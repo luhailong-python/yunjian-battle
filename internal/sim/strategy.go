@@ -87,7 +87,7 @@ type WaveSpawn struct {
 	Count int
 }
 
-// CoopWavePlan 定义 5 波递进式天劫妖潮（每波节拍紧凑，无冗长垃圾时间）
+// CoopWavePlan 定义 5 波递进式天劫妖潮（每波节拍紧凑，3~5 分钟清爽一局）
 func CoopWavePlan(wave int) []WaveSpawn {
 	switch wave {
 	case 1:
@@ -101,4 +101,42 @@ func CoopWavePlan(wave int) []WaveSpawn {
 	default:
 		return []WaveSpawn{{Kind: "golem", Count: 4}, {Kind: "boss", Count: 2}, {Kind: "imp", Count: 6}}
 	}
+}
+
+type BlessingSpec struct {
+	BlessingID  string
+	Title       string
+	Description string
+}
+
+// BlessingCatalog 定义局内每波结束后的轻度 Roguelite 二选一道家祝福（纯策略趣味，零氪金数值）
+var BlessingCatalog = []BlessingSpec{
+	{BlessingID: "thunder_chain", Title: "五雷引电", Description: "雷霆阵塔命中寒水减速目标时，感电爆伤提升至 +60%"},
+	{BlessingID: "water_frost", Title: "玄冰凝滞", Description: "寒水减速时长 +40%，减速覆盖范围扩大"},
+	{BlessingID: "fire_blazing", Title: "离火燎原", Description: "离火焚阵伤害 +30%，命中减速目标触发强效灼烧"},
+	{BlessingID: "spirit_spring", Title: "灵泉涌动", Description: "全队守城城主立即回复 45 灵力，后续每秒回复额外 +2"},
+	{BlessingID: "jade_bastion", Title: "玄玉护城", Description: "立即修复城防 55 耐久，且护城结界额外延长 3 秒"},
+	{BlessingID: "fortune_gold", Title: "招财纳吉", Description: "本局战后国库赏银与荣誉额外 +20%（喜庆加彩！）"},
+}
+
+// PickTwoBlessings 根据种子从尚未选中的道家祝福中挑出 2 个供全队二选一
+func PickTwoBlessings(seed int64, active map[string]bool) []BlessingSpec {
+	pool := make([]BlessingSpec, 0, len(BlessingCatalog))
+	for _, b := range BlessingCatalog {
+		if !active[b.BlessingID] {
+			pool = append(pool, b)
+		}
+	}
+	if len(pool) < 2 {
+		pool = append([]BlessingSpec(nil), BlessingCatalog...)
+	}
+	if seed < 0 {
+		seed = -seed
+	}
+	i1 := int(seed % int64(len(pool)))
+	i2 := (i1 + 1 + int((seed/7)%int64(len(pool)-1))) % len(pool)
+	if i2 == i1 {
+		i2 = (i1 + 1) % len(pool)
+	}
+	return []BlessingSpec{pool[i1], pool[i2]}
 }

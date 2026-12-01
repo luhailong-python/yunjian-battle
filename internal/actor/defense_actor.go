@@ -51,6 +51,13 @@ type mSwitchTeam struct {
 	session *Session
 	team    string
 }
+type mChooseBlessing struct {
+	session    *Session
+	blessingID string
+}
+type mRerollBlessing struct {
+	session *Session
+}
 type mStartMatch struct{ session *Session }
 type mStepTicks struct {
 	steps int
@@ -66,6 +73,8 @@ func (mPlaceTower) isRoomMsg()      {}
 func (mCastSkill) isRoomMsg()       {}
 func (mDispatchAssault) isRoomMsg() {}
 func (mSwitchTeam) isRoomMsg()      {}
+func (mChooseBlessing) isRoomMsg()  {}
+func (mRerollBlessing) isRoomMsg()  {}
 func (mStartMatch) isRoomMsg()      {}
 func (mStepTicks) isRoomMsg()       {}
 func (mSummary) isRoomMsg()         {}
@@ -96,25 +105,35 @@ type DefenseRoomActor struct {
 	httpClient   *http.Client
 
 	// 以下字段严格由 Actor 单协程独占访问
-	mode             string // coop_wave | pvp_duel
-	cityID           string
-	cityName         string
-	hostPlayerID     string
-	hostName         string
-	gridW            int
-	gridH            int
-	powerBonus       int
-	waterBonus       int
-	status           string // waiting | running | finished
-	currentWave      int
-	maxWaves         int
-	remainMs         int
-	cityHP           int
-	maxCityHP        int
-	shieldMs         int
-	reinforceMs      int
-	totalKills       int
-	roadPath         []domain.GridCoord
+	inviteCode          string
+	sharedThemeID       string
+	mode                string // coop_wave | pvp_duel
+	cityID              string
+	cityName            string
+	hostPlayerID        string
+	hostName            string
+	gridW               int
+	gridH               int
+	powerBonus          int
+	waterBonus          int
+	synergy             domain.CitySynergy
+	synergySummary      []string
+	status              string // waiting | running | finished
+	currentWave         int
+	maxWaves            int
+	remainMs            int
+	cityHP              int
+	maxCityHP           int
+	shieldMs            int
+	reinforceMs         int
+	totalKills          int
+	comboCount          int
+	blessingOfferedWave int
+	blessingRerollsLeft int
+	blessingSeed        int64
+	pendingBlessings    []domain.BlessingOption
+	activeBlessings     map[string]bool
+	roadPath            []domain.GridCoord
 	players          map[string]*domain.DefensePlayer
 	sessions         map[string]*Session
 	towers           map[string]*towerRuntime
@@ -140,7 +159,7 @@ func defaultRoadPath(w, h int) []domain.GridCoord {
 	}
 }
 
-func NewDefenseRoomActor(roomID, hostID, hostName string, req domain.CreateDefenseRoomRequest, tickMs int, cityNodeURL string, tokens *auth.TokenManager) *DefenseRoomActor {
+func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain.CreateDefenseRoomRequest, tickMs int, cityNodeURL string, tokens *auth.TokenManager) *DefenseRoomActor {
 	if tickMs <= 0 {
 		tickMs = 100
 	}
@@ -157,48 +176,88 @@ func NewDefenseRoomActor(roomID, hostID, hostName string, req domain.CreateDefen
 	}
 	powerBonus := clampInt(req.PowerBonus, 0, 100)
 	waterBonus := clampInt(req.WaterBonus, 0, 100)
+	syn := domain.CitySynergy{
+		ThunderHastePct:  clampInt(req.Synergy.ThunderHastePct, 0, 25),
+		WaterSlowPct:     clampInt(req.Synergy.WaterSlowPct, 0, 25),
+		RepairBoostPct:   clampInt(req.Synergy.RepairBoostPct, 0, 35),
+		StartSpiritBonus: clampInt(req.Synergy.StartSpiritBonus, 0, 60),
+		MaxHpBonus:       clampInt(req.Synergy.MaxHpBonus, 0, 120),
+	}
 	road := req.RoadPath
 	if len(road) < 2 {
 		road = defaultRoadPath(w, h)
 	}
-	maxHP := 240 + powerBonus + waterBonus
+	maxHP := 240 + powerBonus + waterBonus + syn.MaxHpBonus
 	maxWaves := 5
-	remainMs := 180000
+	remainMs := 210000
+	rerolls := 1
+	var synTags []string
 	if mode == "pvp_duel" {
+		// PvP 演武严格公平归一化：屏蔽任何城建规模或外部属性差异，纯拼布阵与派兵策略（零 Pay-to-Win）
+		powerBonus = 50
+		waterBonus = 50
+		syn = domain.CitySynergy{}
+		maxHP = 320
 		maxWaves = 1
 		remainMs = 90000
+		rerolls = 0
+		synTags = []string{"演武公平归一化：攻防数值完全平衡"}
+	} else {
+		if syn.ThunderHastePct > 0 {
+			synTags = append(synTags, fmt.Sprintf("城池电厂：雷塔攻速+%d%%", syn.ThunderHastePct))
+		}
+		if syn.WaterSlowPct > 0 {
+			synTags = append(synTags, fmt.Sprintf("城池水脉：寒水减速+%d%%", syn.WaterSlowPct))
+		}
+		if syn.RepairBoostPct > 0 {
+			synTags = append(synTags, fmt.Sprintf("消防医馆：抢修回血+%d%%", syn.RepairBoostPct))
+		}
+		if syn.StartSpiritBonus > 0 {
+			synTags = append(synTags, fmt.Sprintf("市政地标：开局灵力+%d", syn.StartSpiritBonus))
+		}
+	}
+	sharedTheme := strings.TrimSpace(req.SharedThemeID)
+	if sharedTheme == "" {
+		sharedTheme = "theme_spring_festival"
 	}
 
 	a := &DefenseRoomActor{
-		roomID:       roomID,
-		inbox:        make(chan roomMsg, 256),
-		stopped:      make(chan struct{}),
-		tickMs:       tickMs,
-		cityNodeURL:  strings.TrimRight(strings.TrimSpace(cityNodeURL), "/"),
-		tokens:       tokens,
-		httpClient:   &http.Client{Timeout: 4 * time.Second},
-		mode:         mode,
-		cityID:       req.CityID,
-		cityName:     req.CityName,
-		hostPlayerID: hostID,
-		hostName:     hostName,
-		gridW:        w,
-		gridH:        h,
-		powerBonus:   powerBonus,
-		waterBonus:   waterBonus,
-		status:       "running",
-		currentWave:  0,
-		maxWaves:     maxWaves,
-		remainMs:     remainMs,
-		cityHP:       maxHP,
-		maxCityHP:    maxHP,
-		roadPath:     append([]domain.GridCoord(nil), road...),
-		players:      make(map[string]*domain.DefensePlayer),
-		sessions:     make(map[string]*Session),
-		towers:       make(map[string]*towerRuntime),
-		towerAt:      make(map[[2]int]string),
-		enemies:      make(map[string]*enemyRuntime),
-		waveCooldownMs: 1200,
+		roomID:              roomID,
+		inviteCode:          inviteCode,
+		sharedThemeID:       sharedTheme,
+		inbox:               make(chan roomMsg, 256),
+		stopped:             make(chan struct{}),
+		tickMs:              tickMs,
+		cityNodeURL:         strings.TrimRight(strings.TrimSpace(cityNodeURL), "/"),
+		tokens:              tokens,
+		httpClient:          &http.Client{Timeout: 4 * time.Second},
+		mode:                mode,
+		cityID:              req.CityID,
+		cityName:            req.CityName,
+		hostPlayerID:        hostID,
+		hostName:            hostName,
+		gridW:               w,
+		gridH:               h,
+		powerBonus:          powerBonus,
+		waterBonus:          waterBonus,
+		synergy:             syn,
+		synergySummary:      synTags,
+		status:              "running",
+		currentWave:         0,
+		maxWaves:            maxWaves,
+		remainMs:            remainMs,
+		cityHP:              maxHP,
+		maxCityHP:           maxHP,
+		blessingRerollsLeft: rerolls,
+		blessingSeed:        time.Now().UnixNano()%100000 + 17,
+		activeBlessings:     make(map[string]bool),
+		roadPath:            append([]domain.GridCoord(nil), road...),
+		players:             make(map[string]*domain.DefensePlayer),
+		sessions:            make(map[string]*Session),
+		towers:              make(map[string]*towerRuntime),
+		towerAt:             make(map[[2]int]string),
+		enemies:             make(map[string]*enemyRuntime),
+		waveCooldownMs:      1200,
 	}
 	if a.cityName == "" {
 		a.cityName = "云间仙城"
@@ -242,6 +301,14 @@ func (a *DefenseRoomActor) DispatchAssault(s *Session, req domain.DispatchAssaul
 
 func (a *DefenseRoomActor) SwitchTeam(s *Session, team string) {
 	a.send(mSwitchTeam{session: s, team: team})
+}
+
+func (a *DefenseRoomActor) ChooseBlessing(s *Session, blessingID string) {
+	a.send(mChooseBlessing{session: s, blessingID: blessingID})
+}
+
+func (a *DefenseRoomActor) RerollBlessing(s *Session) {
+	a.send(mRerollBlessing{session: s})
 }
 
 func (a *DefenseRoomActor) StartMatch(s *Session) {
@@ -320,6 +387,10 @@ func (a *DefenseRoomActor) loop() {
 				a.handleDispatchAssault(m.session, m.req)
 			case mSwitchTeam:
 				a.handleSwitchTeam(m.session, m.team)
+			case mChooseBlessing:
+				a.handleChooseBlessing(m.session, m.blessingID)
+			case mRerollBlessing:
+				a.handleRerollBlessing(m.session)
 			case mStartMatch:
 				if a.status == "waiting" {
 					a.status = "running"
@@ -368,7 +439,7 @@ func (a *DefenseRoomActor) handleJoin(s *Session) {
 	a.sessions[s.SessionID] = s
 
 	if _, exists := a.players[s.PlayerID]; !exists {
-		initSpirit := 140 + a.powerBonus/2
+		initSpirit := 140 + a.powerBonus/2 + a.synergy.StartSpiritBonus
 		if team == "attacker" {
 			initSpirit = 120
 		}
@@ -493,7 +564,11 @@ func (a *DefenseRoomActor) handleCastSkill(s *Session, req domain.CastSkillPaylo
 			return
 		}
 		p.Spirit -= 35
-		a.shieldMs = 6000
+		dur := 6000
+		if a.activeBlessings["jade_bastion"] {
+			dur += 3000
+		}
+		a.shieldMs = dur
 		p.Score += 20
 		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{Kind: "shield", FromX: core.X, FromY: core.Y, ToX: core.X, ToY: core.Y})
 	case "repair":
@@ -502,10 +577,11 @@ func (a *DefenseRoomActor) handleCastSkill(s *Session, req domain.CastSkillPaylo
 			return
 		}
 		p.Spirit -= 40
-		heal := 55 + a.waterBonus/4
+		baseHeal := 55 + a.waterBonus/4
+		heal := baseHeal * (100 + a.synergy.RepairBoostPct) / 100
 		a.cityHP = clampInt(a.cityHP+heal, 0, a.maxCityHP)
 		p.Score += 20
-		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{Kind: "repair", FromX: core.X, FromY: core.Y, ToX: core.X, ToY: core.Y})
+		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{Kind: "repair", FromX: core.X, FromY: core.Y, ToX: core.X, ToY: core.Y, Damage: heal})
 	case "reinforce":
 		if p.Spirit < 30 {
 			a.sendError(s, "INSUFFICIENT_SPIRIT", "灵力驰援需 30 灵力")
@@ -562,6 +638,77 @@ func (a *DefenseRoomActor) handleDispatchAssault(s *Session, req domain.Dispatch
 	a.broadcastState()
 }
 
+func (a *DefenseRoomActor) handleChooseBlessing(s *Session, blessingID string) {
+	if a.status != "running" || a.mode != "coop_wave" || len(a.pendingBlessings) == 0 {
+		return
+	}
+	p := a.players[s.PlayerID]
+	if p == nil || p.Team != "defender" {
+		return
+	}
+	id := strings.TrimSpace(blessingID)
+	found := false
+	for _, opt := range a.pendingBlessings {
+		if opt.BlessingID == id {
+			found = true
+			break
+		}
+	}
+	if !found {
+		a.sendError(s, "INVALID_BLESSING", "该道家祝福不在当前二选一列表中")
+		return
+	}
+	a.activeBlessings[id] = true
+	a.pendingBlessings = nil
+	switch id {
+	case "spirit_spring":
+		for _, pl := range a.players {
+			if pl.Team == "defender" {
+				pl.Spirit = clampInt(pl.Spirit+45, 0, 400)
+			}
+		}
+	case "jade_bastion":
+		a.cityHP = clampInt(a.cityHP+55, 0, a.maxCityHP)
+	}
+	// 选定祝福后立刻缩短波次间隔进入下一波，保持爽快节奏
+	if a.waveCooldownMs > 400 {
+		a.waveCooldownMs = 400
+	}
+	p.Score += 15
+	a.broadcastState()
+}
+
+func (a *DefenseRoomActor) handleRerollBlessing(s *Session) {
+	if a.status != "running" || a.mode != "coop_wave" || len(a.pendingBlessings) == 0 {
+		return
+	}
+	p := a.players[s.PlayerID]
+	if p == nil || p.Team != "defender" {
+		return
+	}
+	if a.blessingRerollsLeft <= 0 {
+		a.sendError(s, "NO_REROLL_LEFT", "本局免费/自愿重随次数已用完")
+		return
+	}
+	a.blessingRerollsLeft--
+	a.blessingSeed += 13
+	a.offerWaveBlessings()
+	a.broadcastState()
+}
+
+func (a *DefenseRoomActor) offerWaveBlessings() {
+	picks := sim.PickTwoBlessings(a.blessingSeed+int64(a.currentWave*31), a.activeBlessings)
+	opts := make([]domain.BlessingOption, 0, len(picks))
+	for _, b := range picks {
+		opts = append(opts, domain.BlessingOption{
+			BlessingID:  b.BlessingID,
+			Title:       b.Title,
+			Description: b.Description,
+		})
+	}
+	a.pendingBlessings = opts
+}
+
 func (a *DefenseRoomActor) stepSim(dtMs int) {
 	if a.status != "running" {
 		return
@@ -580,6 +727,9 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 	if a.spiritRegenAccMs >= 1000 {
 		a.spiritRegenAccMs -= 1000
 		defRegen := 5 + a.powerBonus/25
+		if a.activeBlessings["spirit_spring"] {
+			defRegen += 2
+		}
 		for _, p := range a.players {
 			if p.Team == "attacker" {
 				p.Spirit = clampInt(p.Spirit+11, 0, 400)
@@ -589,14 +739,20 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		}
 	}
 
-	// 2. 协同守城波次推进
+	// 2. 协同守城波次推进（每波清场后弹出二选一道家祝福，6秒后若未选则自动继续绝不卡人）
 	if a.mode == "coop_wave" && len(a.pendingSpawns) == 0 && len(a.enemies) == 0 {
 		if a.currentWave >= a.maxWaves {
 			a.finishMatch(true, "defender")
 			return
 		}
+		if a.currentWave > 0 && a.blessingOfferedWave < a.currentWave {
+			a.blessingOfferedWave = a.currentWave
+			a.offerWaveBlessings()
+			a.waveCooldownMs = 6000
+		}
 		a.waveCooldownMs -= dtMs
 		if a.waveCooldownMs <= 0 {
+			a.pendingBlessings = nil
 			a.currentWave++
 			for _, sp := range sim.CoopWavePlan(a.currentWave) {
 				for i := 0; i < sp.Count; i++ {
@@ -618,7 +774,7 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		}
 	}
 
-	// 4. 防御阵塔寻敌与攻击
+	// 4. 防御阵塔寻敌、城建联动词条与元素联动（水雷感电 / 水火灼烧）
 	speedMult := 1.0
 	if a.reinforceMs > 0 {
 		speedMult = 1.4
@@ -636,23 +792,74 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 			continue
 		}
 		dmg := int(float64(spec.Damage) * (1.0 + 0.35*float64(tr.data.Level-1)))
-		tr.cooldownMs = spec.CooldownMs
-		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{
-			Kind:  tr.data.Kind,
-			FromX: float64(tr.data.X),
-			FromY: float64(tr.data.Y),
-			ToX:   target.data.X,
-			ToY:   target.data.Y,
-		})
-		if spec.SplashRad > 0 {
+		if tr.data.Kind == "fire" && a.activeBlessings["fire_blazing"] {
+			dmg = dmg * 130 / 100
+		}
+		cdMs := spec.CooldownMs
+		if tr.data.Kind == "thunder" && a.synergy.ThunderHastePct > 0 {
+			cdMs = maxInt(320, cdMs*(100-a.synergy.ThunderHastePct)/100)
+		}
+		tr.cooldownMs = cdMs
+
+		slowMs := spec.SlowMs
+		splashRad := spec.SplashRad
+		if tr.data.Kind == "water" {
+			if a.synergy.WaterSlowPct > 0 {
+				slowMs = slowMs * (100 + a.synergy.WaterSlowPct) / 100
+			}
+			if a.activeBlessings["water_frost"] {
+				slowMs = slowMs * 140 / 100
+				splashRad += 0.5
+			}
+		}
+
+		effectKind := tr.data.Kind
+		reportedDmg := dmg
+		if tr.data.Kind == "thunder" && target.data.Slowed {
+			// 水雷感电联动：寒水减速状态遭遇雷霆阵塔触发额外感电落雷爆伤！
+			bonusPct := 135
+			if a.activeBlessings["thunder_chain"] {
+				bonusPct = 160
+			}
+			dmg = dmg * bonusPct / 100
+			reportedDmg = dmg
+			effectKind = "combo_shock"
+			a.comboCount++
+		}
+
+		if splashRad > 0 {
+			triggeredScorch := false
 			for _, e := range a.enemies {
-				if dist2D(e.data.X, e.data.Y, target.data.X, target.data.Y) <= spec.SplashRad {
-					a.damageEnemy(e, dmg, spec.SlowMs, tr.data.OwnerID)
+				if dist2D(e.data.X, e.data.Y, target.data.X, target.data.Y) <= splashRad {
+					hitDmg := dmg
+					if tr.data.Kind == "fire" && e.data.Slowed {
+						scorchPct := 125
+						if a.activeBlessings["fire_blazing"] {
+							scorchPct = 140
+						}
+						hitDmg = hitDmg * scorchPct / 100
+						triggeredScorch = true
+					}
+					a.damageEnemy(e, hitDmg, slowMs, tr.data.OwnerID)
 				}
 			}
+			if triggeredScorch {
+				effectKind = "combo_scorch"
+				reportedDmg = dmg * 125 / 100
+				a.comboCount++
+			}
 		} else {
-			a.damageEnemy(target, dmg, spec.SlowMs, tr.data.OwnerID)
+			a.damageEnemy(target, dmg, slowMs, tr.data.OwnerID)
 		}
+
+		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{
+			Kind:   effectKind,
+			FromX:  float64(tr.data.X),
+			FromY:  float64(tr.data.Y),
+			ToX:    target.data.X,
+			ToY:    target.data.Y,
+			Damage: reportedDmg,
+		})
 	}
 
 	// 5. 推进敌军沿城内道路向城防核心行进
@@ -803,6 +1010,10 @@ func (a *DefenseRoomActor) finishMatch(defenderVictory bool, winnerTeam string) 
 		rewardSilver += 2500
 		rewardHonor += 80
 	}
+	if a.activeBlessings["fortune_gold"] {
+		rewardSilver = rewardSilver * 120 / 100
+		rewardHonor = rewardHonor * 120 / 100
+	}
 	summary := fmt.Sprintf("城池【%s】护城大阵大捷！击溃 %d 名妖魔，国库获赏 %d 两，荣誉 +%d。", a.cityName, a.totalKills, rewardSilver, rewardHonor)
 	if !defenderVictory {
 		if a.mode == "pvp_duel" {
@@ -879,11 +1090,13 @@ func (a *DefenseRoomActor) buildSummary() domain.DefenseRoomSummary {
 	}
 	return domain.DefenseRoomSummary{
 		RoomID:        a.roomID,
+		InviteCode:    a.inviteCode,
 		Mode:          a.mode,
 		CityID:        a.cityID,
 		CityName:      a.cityName,
 		HostPlayerID:  a.hostPlayerID,
 		HostName:      a.hostName,
+		SharedThemeID: a.sharedThemeID,
 		Status:        a.status,
 		CurrentWave:   a.currentWave,
 		MaxWaves:      a.maxWaves,
@@ -907,28 +1120,39 @@ func (a *DefenseRoomActor) buildSnapshot() domain.BattleStateSnapshot {
 	for _, e := range a.enemies {
 		enemies = append(enemies, e.data)
 	}
+	activeBless := make([]string, 0, len(a.activeBlessings))
+	for id := range a.activeBlessings {
+		activeBless = append(activeBless, id)
+	}
 	fx := a.pendingEffects
 	a.pendingEffects = nil
 
 	return domain.BattleStateSnapshot{
-		RoomID:           a.roomID,
-		Mode:             a.mode,
-		CityID:           a.cityID,
-		CityName:         a.cityName,
-		Status:           a.status,
-		CurrentWave:      a.currentWave,
-		MaxWaves:         a.maxWaves,
-		RemainingSeconds: (a.remainMs + 999) / 1000,
-		CityHP:           a.cityHP,
-		MaxCityHP:        a.maxCityHP,
-		ShieldSeconds:    (a.shieldMs + 999) / 1000,
-		ReinforceSeconds: (a.reinforceMs + 999) / 1000,
-		TotalKills:       a.totalKills,
-		RoadPath:         append([]domain.GridCoord(nil), a.roadPath...),
-		Players:          players,
-		Towers:           towers,
-		Enemies:          enemies,
-		Effects:          fx,
+		RoomID:              a.roomID,
+		InviteCode:          a.inviteCode,
+		Mode:                a.mode,
+		CityID:              a.cityID,
+		CityName:            a.cityName,
+		SharedThemeID:       a.sharedThemeID,
+		Status:              a.status,
+		CurrentWave:         a.currentWave,
+		MaxWaves:            a.maxWaves,
+		RemainingSeconds:    (a.remainMs + 999) / 1000,
+		CityHP:              a.cityHP,
+		MaxCityHP:           a.maxCityHP,
+		ShieldSeconds:       (a.shieldMs + 999) / 1000,
+		ReinforceSeconds:    (a.reinforceMs + 999) / 1000,
+		TotalKills:          a.totalKills,
+		ComboCount:          a.comboCount,
+		BlessingRerollsLeft: a.blessingRerollsLeft,
+		PendingBlessings:    append([]domain.BlessingOption(nil), a.pendingBlessings...),
+		ActiveBlessings:     activeBless,
+		SynergySummary:      append([]string(nil), a.synergySummary...),
+		RoadPath:            append([]domain.GridCoord(nil), a.roadPath...),
+		Players:             players,
+		Towers:              towers,
+		Enemies:             enemies,
+		Effects:             fx,
 	}
 }
 
@@ -1000,10 +1224,11 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-// DefenseHub 管理本战斗服节点上的全部活跃守城与演武房间 Actor
+// DefenseHub 管理本战斗服节点上的全部活跃守城与演武房间 Actor（支持 6 位邀请码一键拉好友入房）
 type DefenseHub struct {
 	mu          sync.RWMutex
 	rooms       map[string]*DefenseRoomActor
+	byCode      map[string]*DefenseRoomActor
 	tickMs      int
 	cityNodeURL string
 	tokens      *auth.TokenManager
@@ -1016,18 +1241,36 @@ func NewDefenseHub(tickMs int, cityNodeURL string, tokens *auth.TokenManager) *D
 	}
 	return &DefenseHub{
 		rooms:       make(map[string]*DefenseRoomActor),
+		byCode:      make(map[string]*DefenseRoomActor),
 		tickMs:      tickMs,
 		cityNodeURL: cityNodeURL,
 		tokens:      tokens,
 	}
 }
 
+func generateInviteCode(seq int64) string {
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	seed := (time.Now().UnixNano() ^ (seq * 7919)) & 0x7FFFFFFF
+	buf := [6]byte{'Y', 'J', 0, 0, 0, 0}
+	for i := 2; i < 6; i++ {
+		buf[i] = alphabet[seed%int64(len(alphabet))]
+		seed = seed/int64(len(alphabet)) + seq*17 + int64(i)*31
+	}
+	return string(buf[:])
+}
+
 func (h *DefenseHub) CreateRoom(hostID, hostName string, req domain.CreateDefenseRoomRequest) domain.DefenseRoomSummary {
 	h.mu.Lock()
 	h.seq++
 	rid := fmt.Sprintf("def_%d_%d", time.Now().Unix(), h.seq)
-	room := NewDefenseRoomActor(rid, hostID, hostName, req, h.tickMs, h.cityNodeURL, h.tokens)
+	code := generateInviteCode(h.seq)
+	for _, exists := h.byCode[code]; exists; _, exists = h.byCode[code] {
+		h.seq++
+		code = generateInviteCode(h.seq)
+	}
+	room := NewDefenseRoomActor(rid, code, hostID, hostName, req, h.tickMs, h.cityNodeURL, h.tokens)
 	h.rooms[rid] = room
+	h.byCode[code] = room
 	h.mu.Unlock()
 	return room.Summary()
 }
@@ -1035,6 +1278,16 @@ func (h *DefenseHub) CreateRoom(hostID, hostName string, req domain.CreateDefens
 func (h *DefenseHub) Get(roomID string) (*DefenseRoomActor, bool) {
 	h.mu.RLock()
 	r, ok := h.rooms[roomID]
+	if !ok {
+		r, ok = h.byCode[strings.ToUpper(strings.TrimSpace(roomID))]
+	}
+	h.mu.RUnlock()
+	return r, ok
+}
+
+func (h *DefenseHub) GetByCode(code string) (*DefenseRoomActor, bool) {
+	h.mu.RLock()
+	r, ok := h.byCode[strings.ToUpper(strings.TrimSpace(code))]
 	h.mu.RUnlock()
 	return r, ok
 }

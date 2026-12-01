@@ -16,6 +16,20 @@ message GridCoord {
   float y = 2;
 }
 
+message CitySynergy {
+  int32 thunder_haste_pct = 1;
+  int32 water_slow_pct = 2;
+  int32 repair_boost_pct = 3;
+  int32 start_spirit_bonus = 4;
+  int32 max_hp_bonus = 5;
+}
+
+message BlessingOption {
+  string blessing_id = 1;
+  string title = 2;
+  string description = 3;
+}
+
 message CreateDefenseRoomRequest {
   string mode = 1;           // coop_wave | pvp_duel
   string city_id = 2;
@@ -25,6 +39,8 @@ message CreateDefenseRoomRequest {
   int32 power_bonus = 6;     // 来自城建服电网覆盖加成（0..100）
   int32 water_bonus = 7;     // 来自城建服供水覆盖加成（0..100）
   repeated GridCoord road_path = 8;
+  CitySynergy synergy = 9;
+  string shared_theme_id = 10;
 }
 
 message DefenseRoomSummary {
@@ -41,6 +57,8 @@ message DefenseRoomSummary {
   int32 max_city_hp = 11;
   int32 defender_count = 12;
   int32 attacker_count = 13;
+  string invite_code = 14;
+  string shared_theme_id = 15;
 }
 
 message DefensePlayer {
@@ -75,11 +93,12 @@ message DefenseEnemy {
 }
 
 message AttackEffect {
-  string kind = 1;           // thunder | water | fire | shield | repair | reinforce
+  string kind = 1;           // thunder | water | fire | combo_shock | combo_scorch | shield | repair | reinforce
   float from_x = 2;
   float from_y = 3;
   float to_x = 4;
   float to_y = 5;
+  int32 damage = 6;
 }
 
 message BattleStateSnapshot {
@@ -101,6 +120,13 @@ message BattleStateSnapshot {
   repeated DefenseTower towers = 16;
   repeated DefenseEnemy enemies = 17;
   repeated AttackEffect effects = 18;
+  string invite_code = 19;
+  string shared_theme_id = 20;
+  int32 combo_count = 21;
+  int32 blessing_rerolls_left = 22;
+  repeated BlessingOption pending_blessings = 23;
+  repeated string active_blessings = 24;
+  repeated string synergy_summary = 25;
 }
 
 message PlaceTowerRequest {

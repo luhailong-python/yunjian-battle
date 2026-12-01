@@ -7,24 +7,42 @@ type GridCoord struct {
 	Y float64 `json:"y"`
 }
 
+type CitySynergy struct {
+	ThunderHastePct  int `json:"thunderHastePct"`  // 0..25
+	WaterSlowPct     int `json:"waterSlowPct"`     // 0..25
+	RepairBoostPct   int `json:"repairBoostPct"`   // 0..35
+	StartSpiritBonus int `json:"startSpiritBonus"` // 0..60
+	MaxHpBonus       int `json:"maxHpBonus"`       // 0..120
+}
+
+type BlessingOption struct {
+	BlessingID  string `json:"blessingId"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+}
+
 type CreateDefenseRoomRequest struct {
-	Mode       string      `json:"mode"` // coop_wave | pvp_duel
-	CityID     string      `json:"cityId"`
-	CityName   string      `json:"cityName"`
-	GridWidth  int         `json:"gridWidth"`
-	GridHeight int         `json:"gridHeight"`
-	PowerBonus int         `json:"powerBonus"` // 0..100
-	WaterBonus int         `json:"waterBonus"` // 0..100
-	RoadPath   []GridCoord `json:"roadPath,omitempty"`
+	Mode          string      `json:"mode"` // coop_wave | pvp_duel
+	CityID        string      `json:"cityId"`
+	CityName      string      `json:"cityName"`
+	GridWidth     int         `json:"gridWidth"`
+	GridHeight    int         `json:"gridHeight"`
+	PowerBonus    int         `json:"powerBonus"` // 0..100
+	WaterBonus    int         `json:"waterBonus"` // 0..100
+	Synergy       CitySynergy `json:"synergy"`
+	SharedThemeID string      `json:"sharedThemeId,omitempty"` // 房主纯视觉主题共享（0 数值加成）
+	RoadPath      []GridCoord `json:"roadPath,omitempty"`
 }
 
 type DefenseRoomSummary struct {
 	RoomID        string `json:"roomId"`
+	InviteCode    string `json:"inviteCode"`
 	Mode          string `json:"mode"` // coop_wave | pvp_duel
 	CityID        string `json:"cityId"`
 	CityName      string `json:"cityName"`
 	HostPlayerID  string `json:"hostPlayerId"`
 	HostName      string `json:"hostName"`
+	SharedThemeID string `json:"sharedThemeId,omitempty"`
 	Status        string `json:"status"` // waiting | running | finished
 	CurrentWave   int    `json:"currentWave"`
 	MaxWaves      int    `json:"maxWaves"`
@@ -79,32 +97,40 @@ type DefenseEnemy struct {
 }
 
 type AttackEffect struct {
-	Kind  string  `json:"kind"` // thunder | water | fire | shield | repair | reinforce
-	FromX float64 `json:"fromX"`
-	FromY float64 `json:"fromY"`
-	ToX   float64 `json:"toX"`
-	ToY   float64 `json:"toY"`
+	Kind   string  `json:"kind"` // thunder | water | fire | combo_shock | combo_scorch | shield | repair | reinforce
+	FromX  float64 `json:"fromX"`
+	FromY  float64 `json:"fromY"`
+	ToX    float64 `json:"toX"`
+	ToY    float64 `json:"toY"`
+	Damage int     `json:"damage,omitempty"`
 }
 
 type BattleStateSnapshot struct {
-	RoomID           string          `json:"roomId"`
-	Mode             string          `json:"mode"`
-	CityID           string          `json:"cityId"`
-	CityName         string          `json:"cityName"`
-	Status           string          `json:"status"` // waiting | running | finished
-	CurrentWave      int             `json:"currentWave"`
-	MaxWaves         int             `json:"maxWaves"`
-	RemainingSeconds int             `json:"remainingSeconds"`
-	CityHP           int             `json:"cityHp"`
-	MaxCityHP        int             `json:"maxCityHp"`
-	ShieldSeconds    int             `json:"shieldSeconds"`
-	ReinforceSeconds int             `json:"reinforceSeconds"`
-	TotalKills       int             `json:"totalKills"`
-	RoadPath         []GridCoord     `json:"roadPath"`
-	Players          []DefensePlayer `json:"players"`
-	Towers           []DefenseTower  `json:"towers"`
-	Enemies          []DefenseEnemy  `json:"enemies"`
-	Effects          []AttackEffect  `json:"effects"`
+	RoomID              string           `json:"roomId"`
+	InviteCode          string           `json:"inviteCode"`
+	Mode                string           `json:"mode"`
+	CityID              string           `json:"cityId"`
+	CityName            string           `json:"cityName"`
+	SharedThemeID       string           `json:"sharedThemeId,omitempty"`
+	Status              string           `json:"status"` // waiting | running | finished
+	CurrentWave         int              `json:"currentWave"`
+	MaxWaves            int              `json:"maxWaves"`
+	RemainingSeconds    int              `json:"remainingSeconds"`
+	CityHP              int              `json:"cityHp"`
+	MaxCityHP           int              `json:"maxCityHp"`
+	ShieldSeconds       int              `json:"shieldSeconds"`
+	ReinforceSeconds    int              `json:"reinforceSeconds"`
+	TotalKills          int              `json:"totalKills"`
+	ComboCount          int              `json:"comboCount"`
+	BlessingRerollsLeft int              `json:"blessingRerollsLeft"`
+	PendingBlessings    []BlessingOption `json:"pendingBlessings,omitempty"`
+	ActiveBlessings     []string         `json:"activeBlessings,omitempty"`
+	SynergySummary      []string         `json:"synergySummary,omitempty"`
+	RoadPath            []GridCoord      `json:"roadPath"`
+	Players             []DefensePlayer  `json:"players"`
+	Towers              []DefenseTower   `json:"towers"`
+	Enemies             []DefenseEnemy   `json:"enemies"`
+	Effects             []AttackEffect   `json:"effects"`
 }
 
 type DefenseWsEnvelope struct {
@@ -133,6 +159,14 @@ type DispatchAssaultPayload struct {
 
 type SwitchTeamPayload struct {
 	Team string `json:"team"` // defender | attacker
+}
+
+type ChooseBlessingPayload struct {
+	BlessingID string `json:"blessingId"`
+}
+
+type RerollBlessingPayload struct {
+	UsedAdFreeCard bool `json:"usedAdFreeCard"`
 }
 
 type MatchResultEvent struct {

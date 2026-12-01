@@ -59,6 +59,18 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		if code := strings.TrimSpace(r.URL.Query().Get("code")); code != "" {
+			room, ok := s.hub.GetByCode(code)
+			if !ok {
+				writeJSON(w, http.StatusNotFound, domain.ListDefenseRoomsResponse{Ok: false, Error: "未找到该邀请码对应的活跃战局"})
+				return
+			}
+			writeJSON(w, http.StatusOK, domain.ListDefenseRoomsResponse{
+				Ok:    true,
+				Rooms: []domain.DefenseRoomSummary{room.Summary()},
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, domain.ListDefenseRoomsResponse{
 			Ok:    true,
 			Rooms: s.hub.ListSummaries(),
@@ -96,6 +108,9 @@ func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDefenseWS(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
 	roomID := strings.TrimSpace(r.URL.Query().Get("roomId"))
+	if roomID == "" {
+		roomID = strings.TrimSpace(r.URL.Query().Get("code"))
+	}
 	team := strings.TrimSpace(r.URL.Query().Get("team"))
 
 	claims, err := s.tokens.Verify(token)
@@ -173,6 +188,13 @@ func (s *Server) handleDefenseWS(w http.ResponseWriter, r *http.Request) {
 			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
 				room.SwitchTeam(session, p.Team)
 			}
+		case "choose_blessing":
+			var p domain.ChooseBlessingPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				room.ChooseBlessing(session, p.BlessingID)
+			}
+		case "reroll_blessing":
+			room.RerollBlessing(session)
 		case "start_match":
 			room.StartMatch(session)
 		}

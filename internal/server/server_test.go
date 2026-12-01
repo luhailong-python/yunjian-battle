@@ -321,3 +321,132 @@ func TestPvPDuelModeDefenderVsAttacker(t *testing.T) {
 		t.Fatalf("unexpected pvp duel match result: %+v", res)
 	}
 }
+
+func TestInviteCodeSynergyElementalComboAndBlessings(t *testing.T) {
+	tokens := auth.NewTokenManager("synergy-test-secret", time.Hour)
+	hub := actor.NewDefenseHub(100, "", tokens)
+	defer hub.Shutdown()
+	srv := NewServer("defense-syn-1", "", tokens, hub)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	tokHost, _, _ := tokens.Issue("host_yun", "青云房主", "pc", "avatar_01")
+	tokMate, _, _ := tokens.Issue("mate_wx", "微信好友", "wx_minigame", "avatar_05")
+
+	// 1. 携带城建建筑联动词条与房主视觉主题创建协同守城房
+	body, _ := json.Marshal(domain.CreateDefenseRoomRequest{
+		Mode:          "coop_wave",
+		CityID:        "city_syn_1",
+		CityName:      "青云仙城",
+		GridWidth:     24,
+		GridHeight:    24,
+		PowerBonus:    90,
+		WaterBonus:    80,
+		SharedThemeID: "theme_spring_festival",
+		Synergy: domain.CitySynergy{
+			ThunderHastePct:  20,
+			WaterSlowPct:     20,
+			RepairBoostPct:   30,
+			StartSpiritBonus: 40,
+			MaxHpBonus:       80,
+		},
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/defense/rooms", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tokHost)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("create room: %v", err)
+	}
+	var createRes domain.CreateDefenseRoomResponse
+	_ = json.NewDecoder(resp.Body).Decode(&createRes)
+	resp.Body.Close()
+	if !createRes.Ok || createRes.Room == nil || len(createRes.Room.InviteCode) != 6 {
+		t.Fatalf("expected valid 6-char inviteCode, got %+v", createRes.Room)
+	}
+	code := createRes.Room.InviteCode
+	if createRes.Room.SharedThemeID != "theme_spring_festival" {
+		t.Fatalf("expected sharedThemeId propagated, got %q", createRes.Room.SharedThemeID)
+	}
+
+	// 2. 好友通过邀请码查房并直接凭邀请码接入 WebSocket
+	lookupResp, err := http.Get(ts.URL + "/api/v1/defense/rooms?code=" + url.QueryEscape(code))
+	if err != nil {
+		t.Fatalf("lookup by code: %v", err)
+	}
+	var listRes domain.ListDefenseRoomsResponse
+	_ = json.NewDecoder(lookupResp.Body).Decode(&listRes)
+	lookupResp.Body.Close()
+	if !listRes.Ok || len(listRes.Rooms) != 1 || listRes.Rooms[0].InviteCode != code {
+		t.Fatalf("lookup by invite code failed: %+v", listRes)
+	}
+
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/defense"
+	wsHost := dialWS(t, wsBase+"?token="+url.QueryEscape(tokHost)+"&code="+url.QueryEscape(code))
+	defer wsHost.conn.Close()
+	wsHost.waitFor(t, "battle_state")
+
+	wsMate := dialWS(t, wsBase+"?token="+url.QueryEscape(tokMate)+"&code="+url.QueryEscape(code))
+	defer wsMate.conn.Close()
+	wsMate.waitFor(t, "battle_state")
+
+	// 3. 布置寒水塔 + 雷霆塔形成「水雷感电」元素联动，并打完第 1 波触发二选一道家祝福
+	roomID := createRes.Room.RoomID
+	wsHost.send(t, "place_tower", roomID, domain.PlaceTowerPayload{Kind: "water", X: 4, Y: 9})
+	wsHost.waitFor(t, "battle_state")
+	wsHost.send(t, "place_tower", roomID, domain.PlaceTowerPayload{Kind: "thunder", X: 6, Y: 9})
+	wsHost.waitFor(t, "battle_state")
+	wsMate.send(t, "place_tower", roomID, domain.PlaceTowerPayload{Kind: "thunder", X: 8, Y: 9})
+	wsMate.waitFor(t, "battle_state")
+	wsMate.send(t, "place_tower", roomID, domain.PlaceTowerPayload{Kind: "fire", X: 10, Y: 9})
+	wsMate.waitFor(t, "battle_state")
+
+	room, _ := hub.GetByCode(code)
+	if room == nil {
+		t.Fatalf("GetByCode returned nil")
+	}
+
+	var blessedSnap domain.BattleStateSnapshot
+	for i := 0; i < 40; i++ {
+		room.StepTicks(5)
+		sn := room.Snapshot()
+		if len(sn.PendingBlessings) == 2 {
+			blessedSnap = sn
+			break
+		}
+	}
+	if len(blessedSnap.PendingBlessings) != 2 {
+		t.Fatalf("expected 2 pending Daoist blessings after wave 1 clear, got %+v", blessedSnap.PendingBlessings)
+	}
+	if blessedSnap.ComboCount <= 0 {
+		t.Fatalf("expected water+thunder elemental combo count > 0, got %d", blessedSnap.ComboCount)
+	}
+	if len(blessedSnap.SynergySummary) < 3 {
+		t.Fatalf("expected city synergy summary tags, got %v", blessedSnap.SynergySummary)
+	}
+
+	waitState := func(pred func(domain.BattleStateSnapshot) bool) domain.BattleStateSnapshot {
+		for i := 0; i < 120; i++ {
+			env := wsHost.waitFor(t, "battle_state")
+			var st domain.BattleStateSnapshot
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &st); err == nil && pred(st) {
+				return st
+			}
+		}
+		t.Fatalf("timed out waiting for expected battle_state")
+		return domain.BattleStateSnapshot{}
+	}
+
+	// 4. 验证纯自愿重随 1 次 + 选取二选一祝福立即生效
+	wsHost.send(t, "reroll_blessing", roomID, domain.RerollBlessingPayload{UsedAdFreeCard: true})
+	afterReroll := waitState(func(st domain.BattleStateSnapshot) bool {
+		return st.BlessingRerollsLeft == 0 && len(st.PendingBlessings) == 2
+	})
+	chosenID := afterReroll.PendingBlessings[0].BlessingID
+	wsHost.send(t, "choose_blessing", roomID, domain.ChooseBlessingPayload{BlessingID: chosenID})
+	afterChoose := waitState(func(st domain.BattleStateSnapshot) bool {
+		return len(st.PendingBlessings) == 0 && len(st.ActiveBlessings) == 1 && st.ActiveBlessings[0] == chosenID
+	})
+	if len(afterChoose.ActiveBlessings) != 1 || afterChoose.ActiveBlessings[0] != chosenID {
+		t.Fatalf("expected chosen blessing %q active, got %+v", chosenID, afterChoose.ActiveBlessings)
+	}
+}
