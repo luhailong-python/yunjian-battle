@@ -290,11 +290,15 @@ func TestPvPDuelModeDefenderVsAttacker(t *testing.T) {
 		t.Fatalf("expected DEFENDER_ONLY for attacker placing tower, got %+v", ep)
 	}
 
-	// 守方放防塔，攻方主动派兵（小妖冲锋 + 石傀攻城）
+	// 守方放防塔，攻方主动派兵（小妖冲锋 + 石傀攻城），每次等服务端回推 battle_state 确保消息已进入 Actor 队列
 	wsDef.send(t, "place_tower", roomID, domain.PlaceTowerPayload{Kind: "thunder", X: 7, Y: 9})
+	wsDef.waitFor(t, "battle_state")
 	wsDef.send(t, "place_tower", roomID, domain.PlaceTowerPayload{Kind: "water", X: 9, Y: 11})
+	wsDef.waitFor(t, "battle_state")
 	wsAtk.send(t, "dispatch_assault", roomID, domain.DispatchAssaultPayload{Kind: "imp", Count: 2})
+	wsAtk.waitFor(t, "battle_state")
 	wsAtk.send(t, "dispatch_assault", roomID, domain.DispatchAssaultPayload{Kind: "golem", Count: 1})
+	wsAtk.waitFor(t, "battle_state")
 
 	room, _ := hub.Get(roomID)
 	// 推进 25 步验证攻方派出的敌兵真实出场并交战，再推进至 90s 演武结束
