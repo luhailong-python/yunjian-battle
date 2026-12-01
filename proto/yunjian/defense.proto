@@ -1,0 +1,142 @@
+syntax = "proto3";
+
+package yunjian.defense.v1;
+
+option go_package = "defense_node/proto/yunjian/defensev1;defensev1";
+option csharp_namespace = "Yunjian.Proto.DefenseV1";
+
+// 云间城记独立实时多人战斗服契约（完全独立于上游旧回合制 battle 节点）
+// 支持两种实时多人模式：
+//   1. coop_wave : 1-4 人实时协同守城（天劫/妖潮联防）
+//   2. pvp_duel  : 城主间实时攻防演武（守方布塔护城 vs 攻方派妖破阵）
+// 传输层统一 HTTP + RFC 6455 WebSocket，兼容 PC / Android / iOS / WebGL / 微信小游戏
+
+message GridCoord {
+  float x = 1;
+  float y = 2;
+}
+
+message CreateDefenseRoomRequest {
+  string mode = 1;           // coop_wave | pvp_duel
+  string city_id = 2;
+  string city_name = 3;
+  int32 grid_width = 4;
+  int32 grid_height = 5;
+  int32 power_bonus = 6;     // 来自城建服电网覆盖加成（0..100）
+  int32 water_bonus = 7;     // 来自城建服供水覆盖加成（0..100）
+  repeated GridCoord road_path = 8;
+}
+
+message DefenseRoomSummary {
+  string room_id = 1;
+  string mode = 2;           // coop_wave | pvp_duel
+  string city_id = 3;
+  string city_name = 4;
+  string host_player_id = 5;
+  string host_name = 6;
+  string status = 7;         // waiting | running | finished
+  int32 current_wave = 8;
+  int32 max_waves = 9;
+  int32 city_hp = 10;
+  int32 max_city_hp = 11;
+  int32 defender_count = 12;
+  int32 attacker_count = 13;
+}
+
+message DefensePlayer {
+  string player_id = 1;
+  string nickname = 2;
+  string avatar_id = 3;
+  string team = 4;           // defender | attacker
+  int32 spirit = 5;          // 当前灵力 / 攻城妖力
+  int32 score = 6;
+  bool is_commander = 7;
+}
+
+message DefenseTower {
+  string tower_id = 1;
+  string kind = 2;           // thunder | water | fire
+  int32 x = 3;
+  int32 y = 4;
+  int32 level = 5;
+  string owner_id = 6;
+  string owner_name = 7;
+}
+
+message DefenseEnemy {
+  string enemy_id = 1;
+  string kind = 2;           // imp | golem | boss
+  float x = 3;
+  float y = 4;
+  int32 hp = 5;
+  int32 max_hp = 6;
+  bool slowed = 7;
+  int32 path_index = 8;
+}
+
+message AttackEffect {
+  string kind = 1;           // thunder | water | fire | shield | repair | reinforce
+  float from_x = 2;
+  float from_y = 3;
+  float to_x = 4;
+  float to_y = 5;
+}
+
+message BattleStateSnapshot {
+  string room_id = 1;
+  string mode = 2;
+  string city_id = 3;
+  string city_name = 4;
+  string status = 5;         // waiting | running | finished
+  int32 current_wave = 6;
+  int32 max_waves = 7;
+  int32 remaining_seconds = 8;
+  int32 city_hp = 9;
+  int32 max_city_hp = 10;
+  int32 shield_seconds = 11;
+  int32 reinforce_seconds = 12;
+  int32 total_kills = 13;
+  repeated GridCoord road_path = 14;
+  repeated DefensePlayer players = 15;
+  repeated DefenseTower towers = 16;
+  repeated DefenseEnemy enemies = 17;
+  repeated AttackEffect effects = 18;
+}
+
+message PlaceTowerRequest {
+  string kind = 1;           // thunder | water | fire
+  int32 x = 2;
+  int32 y = 3;
+}
+
+message CastSkillRequest {
+  string skill = 1;          // shield | repair | reinforce
+  int32 x = 2;
+  int32 y = 3;
+}
+
+message DispatchAssaultRequest {
+  string kind = 1;           // imp | golem | boss
+  int32 count = 2;
+}
+
+message MatchResultEvent {
+  string match_id = 1;
+  string room_id = 2;
+  string mode = 3;
+  string city_id = 4;
+  bool defender_victory = 5;
+  string winner_team = 6;    // defender | attacker
+  int32 waves_cleared = 7;
+  int32 total_kills = 8;
+  int64 reward_silver = 9;
+  int32 reward_honor = 10;
+  string summary_text = 11;
+}
+
+message DefenseWsEnvelope {
+  string type = 1;
+  int64 seq = 2;
+  string room_id = 3;
+  string payload_json = 4;
+}

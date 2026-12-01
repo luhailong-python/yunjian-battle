@@ -1,0 +1,213 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"sync/atomic"
+
+	"defense_node/internal/actor"
+	"defense_node/internal/auth"
+	"defense_node/internal/domain"
+	"defense_node/internal/ws"
+)
+
+// Server 为独立实时多人守城/演武战服提供跨平台 HTTP + WebSocket 接入（兼容 PC/Android/iOS/WebGL/微信小游戏）
+type Server struct {
+	nodeID      string
+	publicWsURL string
+	tokens      *auth.TokenManager
+	hub         *actor.DefenseHub
+	mux         *http.ServeMux
+	sessionSeq  atomic.Int64
+}
+
+func NewServer(nodeID, publicWsURL string, tokens *auth.TokenManager, hub *actor.DefenseHub) *Server {
+	s := &Server{
+		nodeID:      nodeID,
+		publicWsURL: publicWsURL,
+		tokens:      tokens,
+		hub:         hub,
+		mux:         http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	return withCORS(s.mux)
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("/healthz", s.handleHealth)
+	s.mux.HandleFunc("/api/v1/defense/rooms", s.handleRooms)
+	s.mux.HandleFunc("/ws/defense", s.handleDefenseWS)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"node_id": s.nodeID,
+		"service": "yunjian-defense-node",
+		"version": "0.1.0",
+		"modes":   []string{"coop_wave", "pvp_duel"},
+	})
+}
+
+func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, domain.ListDefenseRoomsResponse{
+			Ok:    true,
+			Rooms: s.hub.ListSummaries(),
+		})
+	case http.MethodPost:
+		claims, ok := s.requireAuth(w, r)
+		if !ok {
+			return
+		}
+		var req domain.CreateDefenseRoomRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, domain.CreateDefenseRoomResponse{Ok: false, Error: "invalid json body"})
+			return
+		}
+		summary := s.hub.CreateRoom(claims.PlayerID, claims.Nickname, req)
+		wsURL := s.publicWsURL
+		if wsURL == "" {
+			scheme := "ws"
+			if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+				scheme = "wss"
+			}
+			wsURL = fmt.Sprintf("%s://%s/ws/defense", scheme, r.Host)
+		}
+		log.Printf("defense_node event=room_created room_id=%s mode=%s city_id=%s host=%s", summary.RoomID, summary.Mode, summary.CityID, claims.PlayerID)
+		writeJSON(w, http.StatusCreated, domain.CreateDefenseRoomResponse{
+			Ok:    true,
+			Room:  &summary,
+			WsURL: wsURL,
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+	}
+}
+
+func (s *Server) handleDefenseWS(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	roomID := strings.TrimSpace(r.URL.Query().Get("roomId"))
+	team := strings.TrimSpace(r.URL.Query().Get("team"))
+
+	claims, err := s.tokens.Verify(token)
+	if err != nil {
+		http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
+		return
+	}
+	room, ok := s.hub.Get(roomID)
+	if !ok {
+		http.Error(w, "defense room not found", http.StatusNotFound)
+		return
+	}
+
+	conn, err := ws.Upgrade(w, r)
+	if err != nil {
+		log.Printf("defense_node event=ws_upgrade_failed err=%v", err)
+		return
+	}
+	defer conn.Close()
+
+	sid := fmt.Sprintf("ds_%d", s.sessionSeq.Add(1))
+	session := &actor.Session{
+		SessionID: sid,
+		PlayerID:  claims.PlayerID,
+		Nickname:  claims.Nickname,
+		AvatarID:  claims.AvatarID,
+		Team:      team,
+		Outbound:  make(chan string, 128),
+	}
+
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		for frame := range session.Outbound {
+			if err := conn.WriteText(frame); err != nil {
+				return
+			}
+		}
+	}()
+
+	room.Join(session)
+	defer func() {
+		room.Leave(session.SessionID)
+		close(session.Outbound)
+		<-writeDone
+	}()
+
+	for {
+		raw, err := conn.ReadText()
+		if err != nil {
+			return
+		}
+		var env domain.DefenseWsEnvelope
+		if err := json.Unmarshal([]byte(raw), &env); err != nil {
+			continue
+		}
+		switch env.Type {
+		case "place_tower":
+			var p domain.PlaceTowerPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				room.PlaceTower(session, p)
+			}
+		case "cast_skill":
+			var p domain.CastSkillPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				room.CastSkill(session, p)
+			}
+		case "dispatch_assault":
+			var p domain.DispatchAssaultPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				room.DispatchAssault(session, p)
+			}
+		case "switch_team":
+			var p domain.SwitchTeamPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				room.SwitchTeam(session, p.Team)
+			}
+		case "start_match":
+			room.StartMatch(session)
+		}
+	}
+}
+
+func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (auth.Claims, bool) {
+	h := strings.TrimSpace(r.Header.Get("Authorization"))
+	if !strings.HasPrefix(h, "Bearer ") {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "missing bearer token"})
+		return auth.Claims{}, false
+	}
+	claims, err := s.tokens.Verify(strings.TrimPrefix(h, "Bearer "))
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": err.Error()})
+		return auth.Claims{}, false
+	}
+	return claims, true
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

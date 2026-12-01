@@ -1,0 +1,8 @@
+{
+  "listen_addr": ":18081",
+  "public_ws_url": "",
+  "city_node_url": "http://127.0.0.1:18080",
+  "token_secret": "yunjian-dev-secret-change-in-prod",
+  "tick_ms": 100,
+  "node_id": "yunjian-defense-node-1"
+}
