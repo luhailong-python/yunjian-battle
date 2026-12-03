@@ -450,3 +450,120 @@ func TestInviteCodeSynergyElementalComboAndBlessings(t *testing.T) {
 		t.Fatalf("expected chosen blessing %q active, got %+v", chosenID, afterChoose.ActiveBlessings)
 	}
 }
+
+func TestEndlessModeRoomAffixSkipBlessingTeamThemeShareAndEmotes(t *testing.T) {
+	tokens := auth.NewTokenManager("endless-secret", time.Hour)
+	hub := actor.NewDefenseHub(100, "", tokens)
+	defer hub.Shutdown()
+	srv := NewServer("defense-endless-1", "", tokens, hub)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	tokHost, _, _ := tokens.Issue("host_free", "免费房主", "pc", "avatar_01")
+	tokMate, _, _ := tokens.Issue("mate_spring", "招财队友", "wx_minigame", "avatar_06")
+
+	// 房主无节庆皮肤（使用经典主题）开「无尽妖潮 + 招财天降词缀」房间
+	body, _ := json.Marshal(domain.CreateDefenseRoomRequest{
+		Mode:          "endless_wave",
+		RoomAffix:     "wealth_rain",
+		CityID:        "city_endless_1",
+		CityName:      "长青仙城",
+		GridWidth:     24,
+		GridHeight:    24,
+		PowerBonus:    80,
+		WaterBonus:    80,
+		SharedThemeID: "theme_classic",
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/defense/rooms", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tokHost)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("create endless room: %v", err)
+	}
+	var createRes domain.CreateDefenseRoomResponse
+	_ = json.NewDecoder(resp.Body).Decode(&createRes)
+	resp.Body.Close()
+	if !createRes.Ok || createRes.Room.Mode != "endless_wave" || createRes.Room.RoomAffix != "wealth_rain" || createRes.Room.MaxWaves != 99 {
+		t.Fatalf("unexpected endless room: %+v", createRes.Room)
+	}
+	roomID := createRes.Room.RoomID
+
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/defense"
+	wsHost := dialWS(t, wsBase+"?token="+url.QueryEscape(tokHost)+"&roomId="+url.QueryEscape(roomID))
+	defer wsHost.conn.Close()
+	wsHost.waitFor(t, "battle_state")
+
+	// 拥有春节招财主题的队友加入后，全房自动免费共享其视觉氛围（0 数值加成）
+	wsMate := dialWS(t, wsBase+"?token="+url.QueryEscape(tokMate)+"&roomId="+url.QueryEscape(roomID)+"&sharedTheme=theme_spring_festival")
+	defer wsMate.conn.Close()
+	wsMate.waitFor(t, "battle_state")
+
+	room, _ := hub.Get(roomID)
+	snap := room.Snapshot()
+	if snap.SharedThemeID != "theme_spring_festival" || snap.SharedThemeBy != "招财队友" {
+		t.Fatalf("expected teammate theme share active, got id=%q by=%q", snap.SharedThemeID, snap.SharedThemeBy)
+	}
+
+	// 验证战局快捷表情广播
+	wsMate.send(t, "send_emote", roomID, domain.QuickEmotePayload{EmoteID: "thunder_water"})
+	emEnv := wsHost.waitFor(t, "emote_broadcast")
+	var em domain.QuickEmotePayload
+	_ = json.Unmarshal([]byte(emEnv.PayloadJSON), &em)
+	if em.EmoteID != "thunder_water" || em.SenderName != "招财队友" {
+		t.Fatalf("unexpected battle emote broadcast: %+v", em)
+	}
+
+	// 放塔清掉第 1 波后验证「跳过祝福换 +35 灵力」
+	wsHost.send(t, "place_tower", roomID, domain.PlaceTowerPayload{Kind: "thunder", X: 5, Y: 9})
+	wsHost.send(t, "place_tower", roomID, domain.PlaceTowerPayload{Kind: "water", X: 7, Y: 9})
+	wsMate.send(t, "place_tower", roomID, domain.PlaceTowerPayload{Kind: "thunder", X: 9, Y: 9})
+	var beforeSkip domain.BattleStateSnapshot
+	for i := 0; i < 40; i++ {
+		room.StepTicks(5)
+		st := room.Snapshot()
+		if len(st.PendingBlessings) == 2 {
+			beforeSkip = st
+			break
+		}
+	}
+	if len(beforeSkip.PendingBlessings) != 2 {
+		t.Fatalf("expected 2 pending blessings after wave 1 in endless mode")
+	}
+	hostSpiritBefore := 0
+	for _, p := range beforeSkip.Players {
+		if p.Nickname == "免费房主" {
+			hostSpiritBefore = p.Spirit
+		}
+	}
+	wsHost.send(t, "skip_blessing", roomID, map[string]any{})
+	findSpirit := func(st domain.BattleStateSnapshot, nick string) int {
+		for _, p := range st.Players {
+			if p.Nickname == nick {
+				return p.Spirit
+			}
+		}
+		return 0
+	}
+	var afterSkip domain.BattleStateSnapshot
+	for i := 0; i < 200; i++ {
+		env := wsHost.waitFor(t, "battle_state")
+		var st domain.BattleStateSnapshot
+		if json.Unmarshal([]byte(env.PayloadJSON), &st) == nil && len(st.PendingBlessings) == 0 && findSpirit(st, "免费房主") >= hostSpiritBefore+30 {
+			afterSkip = st
+			break
+		}
+	}
+	hostSpiritAfter := findSpirit(afterSkip, "免费房主")
+	if hostSpiritAfter < hostSpiritBefore+30 {
+		t.Fatalf("expected skip_blessing spirit bonus (+35), before=%d after=%d", hostSpiritBefore, hostSpiritAfter)
+	}
+
+	// 验证无尽模式「随时撤离领奖」（随时玩、随时停）
+	wsHost.send(t, "withdraw_endless", roomID, map[string]any{})
+	resEnv := wsHost.waitFor(t, "match_result")
+	var res domain.MatchResultEvent
+	_ = json.Unmarshal([]byte(resEnv.PayloadJSON), &res)
+	if !res.DefenderVictory || res.Mode != "endless_wave" || res.RewardSilver <= 0 {
+		t.Fatalf("unexpected endless withdraw result: %+v", res)
+	}
+}

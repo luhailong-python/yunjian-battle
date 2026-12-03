@@ -87,7 +87,7 @@ type WaveSpawn struct {
 	Count int
 }
 
-// CoopWavePlan 定义 5 波递进式天劫妖潮（每波节拍紧凑，3~5 分钟清爽一局）
+// CoopWavePlan 定义递进式天劫妖潮（1~5 波供标准协同守城，6+ 波供无尽模式平滑递进）
 func CoopWavePlan(wave int) []WaveSpawn {
 	switch wave {
 	case 1:
@@ -98,8 +98,30 @@ func CoopWavePlan(wave int) []WaveSpawn {
 		return []WaveSpawn{{Kind: "imp", Count: 6}, {Kind: "golem", Count: 4}}
 	case 4:
 		return []WaveSpawn{{Kind: "golem", Count: 4}, {Kind: "imp", Count: 6}, {Kind: "boss", Count: 1}}
-	default:
+	case 5:
 		return []WaveSpawn{{Kind: "golem", Count: 4}, {Kind: "boss", Count: 2}, {Kind: "imp", Count: 6}}
+	default:
+		extra := wave - 5
+		if extra > 12 {
+			extra = 12
+		}
+		return []WaveSpawn{
+			{Kind: "golem", Count: 4 + extra/2},
+			{Kind: "boss", Count: 2 + extra/3},
+			{Kind: "imp", Count: 6 + extra},
+		}
+	}
+}
+
+// NormalizeRoomAffix 校验并返回规范的房间词缀 ID 与中文展示名（纯趣味变体，零氪金数值）
+func NormalizeRoomAffix(raw string) (string, string) {
+	switch raw {
+	case "wealth_rain":
+		return "wealth_rain", "招财天降（击杀灵力+20% · 赏银+25%）"
+	case "thunder_storm":
+		return "thunder_storm", "天雷劫域（水雷感电+25% · 妖潮提速15%）"
+	default:
+		return "normal", "风调雨顺（标准均衡节奏）"
 	}
 }
 

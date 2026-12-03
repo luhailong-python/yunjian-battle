@@ -51,8 +51,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"ok":      true,
 		"node_id": s.nodeID,
 		"service": "yunjian-defense-node",
-		"version": "0.1.0",
-		"modes":   []string{"coop_wave", "pvp_duel"},
+		"version": "0.2.0",
+		"modes":   []string{"coop_wave", "endless_wave", "pvp_duel"},
 	})
 }
 
@@ -112,6 +112,7 @@ func (s *Server) handleDefenseWS(w http.ResponseWriter, r *http.Request) {
 		roomID = strings.TrimSpace(r.URL.Query().Get("code"))
 	}
 	team := strings.TrimSpace(r.URL.Query().Get("team"))
+	sharedTheme := strings.TrimSpace(r.URL.Query().Get("sharedTheme"))
 
 	claims, err := s.tokens.Verify(token)
 	if err != nil {
@@ -133,12 +134,13 @@ func (s *Server) handleDefenseWS(w http.ResponseWriter, r *http.Request) {
 
 	sid := fmt.Sprintf("ds_%d", s.sessionSeq.Add(1))
 	session := &actor.Session{
-		SessionID: sid,
-		PlayerID:  claims.PlayerID,
-		Nickname:  claims.Nickname,
-		AvatarID:  claims.AvatarID,
-		Team:      team,
-		Outbound:  make(chan string, 128),
+		SessionID:     sid,
+		PlayerID:      claims.PlayerID,
+		Nickname:      claims.Nickname,
+		AvatarID:      claims.AvatarID,
+		Team:          team,
+		SharedThemeID: sharedTheme,
+		Outbound:      make(chan string, 128),
 	}
 
 	writeDone := make(chan struct{})
@@ -195,6 +197,15 @@ func (s *Server) handleDefenseWS(w http.ResponseWriter, r *http.Request) {
 			}
 		case "reroll_blessing":
 			room.RerollBlessing(session)
+		case "skip_blessing":
+			room.SkipBlessing(session)
+		case "send_emote":
+			var p domain.QuickEmotePayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				room.QuickEmote(session, p.EmoteID)
+			}
+		case "withdraw_endless":
+			room.WithdrawEndless(session)
 		case "start_match":
 			room.StartMatch(session)
 		}

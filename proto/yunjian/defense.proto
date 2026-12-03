@@ -41,11 +41,12 @@ message CreateDefenseRoomRequest {
   repeated GridCoord road_path = 8;
   CitySynergy synergy = 9;
   string shared_theme_id = 10;
+  string room_affix = 11;    // normal | wealth_rain | thunder_storm
 }
 
 message DefenseRoomSummary {
   string room_id = 1;
-  string mode = 2;           // coop_wave | pvp_duel
+  string mode = 2;           // coop_wave | endless_wave | pvp_duel
   string city_id = 3;
   string city_name = 4;
   string host_player_id = 5;
@@ -59,6 +60,8 @@ message DefenseRoomSummary {
   int32 attacker_count = 13;
   string invite_code = 14;
   string shared_theme_id = 15;
+  string shared_theme_by = 16;
+  string room_affix = 17;
 }
 
 message DefensePlayer {

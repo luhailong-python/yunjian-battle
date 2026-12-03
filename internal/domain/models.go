@@ -22,7 +22,8 @@ type BlessingOption struct {
 }
 
 type CreateDefenseRoomRequest struct {
-	Mode          string      `json:"mode"` // coop_wave | pvp_duel
+	Mode          string      `json:"mode"` // coop_wave | endless_wave | pvp_duel
+	RoomAffix     string      `json:"roomAffix,omitempty"` // normal | wealth_rain | thunder_storm
 	CityID        string      `json:"cityId"`
 	CityName      string      `json:"cityName"`
 	GridWidth     int         `json:"gridWidth"`
@@ -30,19 +31,21 @@ type CreateDefenseRoomRequest struct {
 	PowerBonus    int         `json:"powerBonus"` // 0..100
 	WaterBonus    int         `json:"waterBonus"` // 0..100
 	Synergy       CitySynergy `json:"synergy"`
-	SharedThemeID string      `json:"sharedThemeId,omitempty"` // 房主纯视觉主题共享（0 数值加成）
+	SharedThemeID string      `json:"sharedThemeId,omitempty"` // 房主/队友纯视觉主题共享（0 数值加成）
 	RoadPath      []GridCoord `json:"roadPath,omitempty"`
 }
 
 type DefenseRoomSummary struct {
 	RoomID        string `json:"roomId"`
 	InviteCode    string `json:"inviteCode"`
-	Mode          string `json:"mode"` // coop_wave | pvp_duel
+	Mode          string `json:"mode"` // coop_wave | endless_wave | pvp_duel
+	RoomAffix     string `json:"roomAffix"`
 	CityID        string `json:"cityId"`
 	CityName      string `json:"cityName"`
 	HostPlayerID  string `json:"hostPlayerId"`
 	HostName      string `json:"hostName"`
 	SharedThemeID string `json:"sharedThemeId,omitempty"`
+	SharedThemeBy string `json:"sharedThemeBy,omitempty"`
 	Status        string `json:"status"` // waiting | running | finished
 	CurrentWave   int    `json:"currentWave"`
 	MaxWaves      int    `json:"maxWaves"`
@@ -109,9 +112,12 @@ type BattleStateSnapshot struct {
 	RoomID              string           `json:"roomId"`
 	InviteCode          string           `json:"inviteCode"`
 	Mode                string           `json:"mode"`
+	RoomAffix           string           `json:"roomAffix"`
+	RoomAffixLabel      string           `json:"roomAffixLabel,omitempty"`
 	CityID              string           `json:"cityId"`
 	CityName            string           `json:"cityName"`
 	SharedThemeID       string           `json:"sharedThemeId,omitempty"`
+	SharedThemeBy       string           `json:"sharedThemeBy,omitempty"`
 	Status              string           `json:"status"` // waiting | running | finished
 	CurrentWave         int              `json:"currentWave"`
 	MaxWaves            int              `json:"maxWaves"`
@@ -167,6 +173,15 @@ type ChooseBlessingPayload struct {
 
 type RerollBlessingPayload struct {
 	UsedAdFreeCard bool `json:"usedAdFreeCard"`
+}
+
+type QuickEmotePayload struct {
+	SenderID   string `json:"senderId,omitempty"`
+	SenderName string `json:"senderName,omitempty"`
+	AvatarID   string `json:"avatarId,omitempty"`
+	EmoteID    string `json:"emoteId"` // fortune | cheer | thunder_water | salute
+	Label      string `json:"label,omitempty"`
+	SentAtUnix int64  `json:"sentAtUnix,omitempty"`
 }
 
 type MatchResultEvent struct {

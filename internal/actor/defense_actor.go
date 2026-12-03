@@ -18,12 +18,13 @@ import (
 
 // Session 表示战斗服房间中的已认证 WebSocket 客户端会话
 type Session struct {
-	SessionID string
-	PlayerID  string
-	Nickname  string
-	AvatarID  string
-	Team      string // defender | attacker
-	Outbound  chan string
+	SessionID     string
+	PlayerID      string
+	Nickname      string
+	AvatarID      string
+	Team          string // defender | attacker
+	SharedThemeID string // 任意队友若拥有并开启房间主题视觉共享，全队可同享视觉氛围（0 数值加成）
+	Outbound      chan string
 }
 
 type roomMsg interface {
@@ -58,6 +59,16 @@ type mChooseBlessing struct {
 type mRerollBlessing struct {
 	session *Session
 }
+type mSkipBlessing struct {
+	session *Session
+}
+type mQuickEmote struct {
+	session *Session
+	emoteID string
+}
+type mWithdrawEndless struct {
+	session *Session
+}
 type mStartMatch struct{ session *Session }
 type mStepTicks struct {
 	steps int
@@ -75,6 +86,9 @@ func (mDispatchAssault) isRoomMsg() {}
 func (mSwitchTeam) isRoomMsg()      {}
 func (mChooseBlessing) isRoomMsg()  {}
 func (mRerollBlessing) isRoomMsg()  {}
+func (mSkipBlessing) isRoomMsg()    {}
+func (mQuickEmote) isRoomMsg()      {}
+func (mWithdrawEndless) isRoomMsg() {}
 func (mStartMatch) isRoomMsg()      {}
 func (mStepTicks) isRoomMsg()       {}
 func (mSummary) isRoomMsg()         {}
@@ -107,7 +121,10 @@ type DefenseRoomActor struct {
 	// 以下字段严格由 Actor 单协程独占访问
 	inviteCode          string
 	sharedThemeID       string
-	mode                string // coop_wave | pvp_duel
+	sharedThemeBy       string
+	mode                string // coop_wave | endless_wave | pvp_duel
+	roomAffix           string // normal | wealth_rain | thunder_storm
+	roomAffixLabel      string
 	cityID              string
 	cityName            string
 	hostPlayerID        string
@@ -164,9 +181,10 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 		tickMs = 100
 	}
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
-	if mode != "pvp_duel" {
+	if mode != "pvp_duel" && mode != "endless_wave" {
 		mode = "coop_wave"
 	}
+	affixID, affixLabel := sim.NormalizeRoomAffix(strings.ToLower(strings.TrimSpace(req.RoomAffix)))
 	w, h := req.GridWidth, req.GridHeight
 	if w < 12 || w > 64 {
 		w = 24
@@ -191,12 +209,18 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 	maxWaves := 5
 	remainMs := 210000
 	rerolls := 1
+	if mode == "endless_wave" {
+		maxWaves = 99
+		remainMs = 600000
+		rerolls = 2
+	}
 	var synTags []string
 	if mode == "pvp_duel" {
 		// PvP 演武严格公平归一化：屏蔽任何城建规模或外部属性差异，纯拼布阵与派兵策略（零 Pay-to-Win）
 		powerBonus = 50
 		waterBonus = 50
 		syn = domain.CitySynergy{}
+		affixID, affixLabel = sim.NormalizeRoomAffix("normal")
 		maxHP = 320
 		maxWaves = 1
 		remainMs = 90000
@@ -215,16 +239,23 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 		if syn.StartSpiritBonus > 0 {
 			synTags = append(synTags, fmt.Sprintf("市政地标：开局灵力+%d", syn.StartSpiritBonus))
 		}
+		if affixID != "normal" {
+			synTags = append(synTags, "房间词缀："+affixLabel)
+		}
 	}
 	sharedTheme := strings.TrimSpace(req.SharedThemeID)
+	sharedThemeBy := ""
 	if sharedTheme == "" {
-		sharedTheme = "theme_spring_festival"
+		sharedTheme = "theme_classic"
+	} else if sharedTheme != "theme_classic" {
+		sharedThemeBy = hostName
 	}
 
 	a := &DefenseRoomActor{
 		roomID:              roomID,
 		inviteCode:          inviteCode,
 		sharedThemeID:       sharedTheme,
+		sharedThemeBy:       sharedThemeBy,
 		inbox:               make(chan roomMsg, 256),
 		stopped:             make(chan struct{}),
 		tickMs:              tickMs,
@@ -232,6 +263,8 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 		tokens:              tokens,
 		httpClient:          &http.Client{Timeout: 4 * time.Second},
 		mode:                mode,
+		roomAffix:           affixID,
+		roomAffixLabel:      affixLabel,
 		cityID:              req.CityID,
 		cityName:            req.CityName,
 		hostPlayerID:        hostID,
@@ -309,6 +342,18 @@ func (a *DefenseRoomActor) ChooseBlessing(s *Session, blessingID string) {
 
 func (a *DefenseRoomActor) RerollBlessing(s *Session) {
 	a.send(mRerollBlessing{session: s})
+}
+
+func (a *DefenseRoomActor) SkipBlessing(s *Session) {
+	a.send(mSkipBlessing{session: s})
+}
+
+func (a *DefenseRoomActor) QuickEmote(s *Session, emoteID string) {
+	a.send(mQuickEmote{session: s, emoteID: emoteID})
+}
+
+func (a *DefenseRoomActor) WithdrawEndless(s *Session) {
+	a.send(mWithdrawEndless{session: s})
 }
 
 func (a *DefenseRoomActor) StartMatch(s *Session) {
@@ -391,6 +436,14 @@ func (a *DefenseRoomActor) loop() {
 				a.handleChooseBlessing(m.session, m.blessingID)
 			case mRerollBlessing:
 				a.handleRerollBlessing(m.session)
+			case mSkipBlessing:
+				a.handleSkipBlessing(m.session)
+			case mQuickEmote:
+				a.handleQuickEmote(m.session, m.emoteID)
+			case mWithdrawEndless:
+				if a.mode == "endless_wave" && a.status == "running" {
+					a.finishMatch(true, "defender")
+				}
 			case mStartMatch:
 				if a.status == "waiting" {
 					a.status = "running"
@@ -425,7 +478,7 @@ func (a *DefenseRoomActor) loop() {
 
 func (a *DefenseRoomActor) handleJoin(s *Session) {
 	team := strings.ToLower(strings.TrimSpace(s.Team))
-	if a.mode == "coop_wave" {
+	if a.mode == "coop_wave" || a.mode == "endless_wave" {
 		team = "defender"
 	} else if team != "attacker" && team != "defender" {
 		// PvP 演武：房主默认守方，首位非房主加入默认攻方，随时可切阵营
@@ -437,6 +490,13 @@ func (a *DefenseRoomActor) handleJoin(s *Session) {
 	}
 	s.Team = team
 	a.sessions[s.SessionID] = s
+
+	// 多人联机社交视觉裂变：房内任意一名队友拥有并开启节庆主题皮肤，全队立即免费共享视觉氛围（0 数值加成）
+	st := strings.TrimSpace(s.SharedThemeID)
+	if st != "" && st != "theme_classic" && (a.sharedThemeID == "" || a.sharedThemeID == "theme_classic") {
+		a.sharedThemeID = st
+		a.sharedThemeBy = s.Nickname
+	}
 
 	if _, exists := a.players[s.PlayerID]; !exists {
 		initSpirit := 140 + a.powerBonus/2 + a.synergy.StartSpiritBonus
@@ -639,7 +699,7 @@ func (a *DefenseRoomActor) handleDispatchAssault(s *Session, req domain.Dispatch
 }
 
 func (a *DefenseRoomActor) handleChooseBlessing(s *Session, blessingID string) {
-	if a.status != "running" || a.mode != "coop_wave" || len(a.pendingBlessings) == 0 {
+	if a.status != "running" || (a.mode != "coop_wave" && a.mode != "endless_wave") || len(a.pendingBlessings) == 0 {
 		return
 	}
 	p := a.players[s.PlayerID]
@@ -679,7 +739,7 @@ func (a *DefenseRoomActor) handleChooseBlessing(s *Session, blessingID string) {
 }
 
 func (a *DefenseRoomActor) handleRerollBlessing(s *Session) {
-	if a.status != "running" || a.mode != "coop_wave" || len(a.pendingBlessings) == 0 {
+	if a.status != "running" || (a.mode != "coop_wave" && a.mode != "endless_wave") || len(a.pendingBlessings) == 0 {
 		return
 	}
 	p := a.players[s.PlayerID]
@@ -694,6 +754,50 @@ func (a *DefenseRoomActor) handleRerollBlessing(s *Session) {
 	a.blessingSeed += 13
 	a.offerWaveBlessings()
 	a.broadcastState()
+}
+
+// handleSkipBlessing 跳过祝福换灵力（补齐「选 / 重随 / 跳过」策略博弈，绝不卡节奏）
+func (a *DefenseRoomActor) handleSkipBlessing(s *Session) {
+	if a.status != "running" || (a.mode != "coop_wave" && a.mode != "endless_wave") || len(a.pendingBlessings) == 0 {
+		return
+	}
+	p := a.players[s.PlayerID]
+	if p == nil || p.Team != "defender" {
+		return
+	}
+	a.pendingBlessings = nil
+	for _, pl := range a.players {
+		if pl.Team == "defender" {
+			pl.Spirit = clampInt(pl.Spirit+35, 0, 400)
+		}
+	}
+	if a.waveCooldownMs > 300 {
+		a.waveCooldownMs = 300
+	}
+	a.broadcastState()
+}
+
+func (a *DefenseRoomActor) handleQuickEmote(s *Session, emoteID string) {
+	labels := map[string]string{
+		"fortune":       "招财进宝，岁岁长安！",
+		"cheer":         "稳住阵脚，齐心守城！",
+		"thunder_water": "水雷联动，天劫退散！",
+		"salute":        "拱手纳福，大吉大利！",
+	}
+	id := strings.ToLower(strings.TrimSpace(emoteID))
+	lbl, ok := labels[id]
+	if !ok {
+		id = "fortune"
+		lbl = labels[id]
+	}
+	a.broadcast("emote_broadcast", domain.QuickEmotePayload{
+		SenderID:   s.PlayerID,
+		SenderName: s.Nickname,
+		AvatarID:   s.AvatarID,
+		EmoteID:    id,
+		Label:      lbl,
+		SentAtUnix: time.Now().Unix(),
+	})
 }
 
 func (a *DefenseRoomActor) offerWaveBlessings() {
@@ -739,8 +843,8 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		}
 	}
 
-	// 2. 协同守城波次推进（每波清场后弹出二选一道家祝福，6秒后若未选则自动继续绝不卡人）
-	if a.mode == "coop_wave" && len(a.pendingSpawns) == 0 && len(a.enemies) == 0 {
+	// 2. 协同守城 / 无尽守城波次推进（每波清场后弹出二选一道家祝福，6秒后若未选则自动继续绝不卡人）
+	if (a.mode == "coop_wave" || a.mode == "endless_wave") && len(a.pendingSpawns) == 0 && len(a.enemies) == 0 {
 		if a.currentWave >= a.maxWaves {
 			a.finishMatch(true, "defender")
 			return
@@ -821,6 +925,9 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 			if a.activeBlessings["thunder_chain"] {
 				bonusPct = 160
 			}
+			if a.roomAffix == "thunder_storm" {
+				bonusPct += 25
+			}
 			dmg = dmg * bonusPct / 100
 			reportedDmg = dmg
 			effectKind = "combo_shock"
@@ -873,6 +980,9 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 			e.data.Slowed = e.slowRemainMs > 0
 		}
 		spd := e.spec.SpeedTilesPs
+		if a.roomAffix == "thunder_storm" {
+			spd *= 1.15
+		}
 		if e.data.Slowed {
 			spd *= 0.55
 		}
@@ -958,9 +1068,13 @@ func (a *DefenseRoomActor) damageEnemy(e *enemyRuntime, dmg, slowMs int, killerI
 	}
 	if e.data.HP <= 0 {
 		a.totalKills++
+		gain := e.spec.KillSpirit
+		if a.roomAffix == "wealth_rain" {
+			gain = gain * 120 / 100
+		}
 		for _, p := range a.players {
 			if p.Team == "defender" {
-				p.Spirit = clampInt(p.Spirit+e.spec.KillSpirit, 0, 400)
+				p.Spirit = clampInt(p.Spirit+gain, 0, 400)
 			}
 		}
 		if kp, ok := a.players[killerID]; ok {
@@ -1013,6 +1127,9 @@ func (a *DefenseRoomActor) finishMatch(defenderVictory bool, winnerTeam string) 
 	if a.activeBlessings["fortune_gold"] {
 		rewardSilver = rewardSilver * 120 / 100
 		rewardHonor = rewardHonor * 120 / 100
+	}
+	if a.roomAffix == "wealth_rain" {
+		rewardSilver = rewardSilver * 125 / 100
 	}
 	summary := fmt.Sprintf("城池【%s】护城大阵大捷！击溃 %d 名妖魔，国库获赏 %d 两，荣誉 +%d。", a.cityName, a.totalKills, rewardSilver, rewardHonor)
 	if !defenderVictory {
@@ -1092,11 +1209,13 @@ func (a *DefenseRoomActor) buildSummary() domain.DefenseRoomSummary {
 		RoomID:        a.roomID,
 		InviteCode:    a.inviteCode,
 		Mode:          a.mode,
+		RoomAffix:     a.roomAffix,
 		CityID:        a.cityID,
 		CityName:      a.cityName,
 		HostPlayerID:  a.hostPlayerID,
 		HostName:      a.hostName,
 		SharedThemeID: a.sharedThemeID,
+		SharedThemeBy: a.sharedThemeBy,
 		Status:        a.status,
 		CurrentWave:   a.currentWave,
 		MaxWaves:      a.maxWaves,
@@ -1131,9 +1250,12 @@ func (a *DefenseRoomActor) buildSnapshot() domain.BattleStateSnapshot {
 		RoomID:              a.roomID,
 		InviteCode:          a.inviteCode,
 		Mode:                a.mode,
+		RoomAffix:           a.roomAffix,
+		RoomAffixLabel:      a.roomAffixLabel,
 		CityID:              a.cityID,
 		CityName:            a.cityName,
 		SharedThemeID:       a.sharedThemeID,
+		SharedThemeBy:       a.sharedThemeBy,
 		Status:              a.status,
 		CurrentWave:         a.currentWave,
 		MaxWaves:            a.maxWaves,
