@@ -69,6 +69,17 @@ type mQuickEmote struct {
 type mWithdrawEndless struct {
 	session *Session
 }
+type mSelectFormation struct {
+	session     *Session
+	formationID string
+}
+type mBanSkill struct {
+	session *Session
+	skillID string
+}
+type mSurrender struct {
+	session *Session
+}
 type mStartMatch struct{ session *Session }
 type mStepTicks struct {
 	steps int
@@ -89,6 +100,9 @@ func (mRerollBlessing) isRoomMsg()  {}
 func (mSkipBlessing) isRoomMsg()    {}
 func (mQuickEmote) isRoomMsg()      {}
 func (mWithdrawEndless) isRoomMsg() {}
+func (mSelectFormation) isRoomMsg() {}
+func (mBanSkill) isRoomMsg()        {}
+func (mSurrender) isRoomMsg()       {}
 func (mStartMatch) isRoomMsg()      {}
 func (mStepTicks) isRoomMsg()       {}
 func (mSummary) isRoomMsg()         {}
@@ -122,9 +136,26 @@ type DefenseRoomActor struct {
 	inviteCode          string
 	sharedThemeID       string
 	sharedThemeBy       string
-	mode                string // coop_wave | endless_wave | pvp_duel
+	mode                string // coop_wave | endless_wave | festival_beast | pvp_duel
 	roomAffix           string // normal | wealth_rain | thunder_storm
 	roomAffixLabel      string
+	weeklyAffix         sim.WeeklyAffixSpec
+	openBackfill        bool
+	defenderFormation   string
+	attackerFormation   string
+	dizaiOpeningGranted bool
+	coreShield          int
+	clutchShieldUsed    bool
+	skillCastCount      int
+	woodRegenAccMs      int
+	banWindowMs         int
+	bannedSkills        map[string]bool
+	teamBanned          map[string]bool
+	telegraphCooldownMs int
+	telegraphRemainMs   int
+	telegraphText       string
+	telegraphDmgAcc     int
+	parryCount          int
 	cityID              string
 	cityName            string
 	hostPlayerID        string
@@ -180,11 +211,14 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 	if tickMs <= 0 {
 		tickMs = 100
 	}
-	mode := strings.ToLower(strings.TrimSpace(req.Mode))
-	if mode != "pvp_duel" && mode != "endless_wave" {
-		mode = "coop_wave"
-	}
+	mode := normalizeMode(req.Mode)
 	affixID, affixLabel := sim.NormalizeRoomAffix(strings.ToLower(strings.TrimSpace(req.RoomAffix)))
+	weeklyAffix := sim.ResolveWeeklyWuxingAffix(time.Now())
+	defForm := sim.NormalizeFormation(req.FormationID)
+	openBackfill := mode != "pvp_duel"
+	if req.OpenBackfill != nil {
+		openBackfill = *req.OpenBackfill && mode != "pvp_duel"
+	}
 	w, h := req.GridWidth, req.GridHeight
 	if w < 12 || w > 64 {
 		w = 24
@@ -209,14 +243,19 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 	maxWaves := 5
 	remainMs := 210000
 	rerolls := 1
+	banWindowMs := 0
 	if mode == "endless_wave" {
 		maxWaves = 99
 		remainMs = 600000
 		rerolls = 2
+	} else if mode == "festival_beast" {
+		maxWaves = 3
+		remainMs = 240000
+		rerolls = 1
 	}
 	var synTags []string
 	if mode == "pvp_duel" {
-		// PvP 演武严格公平归一化：屏蔽任何城建规模或外部属性差异，纯拼布阵与派兵策略（零 Pay-to-Win）
+		// PvP 演武严格公平归一化：屏蔽任何城建规模或外部属性差异，纯拼布阵、阵法与派兵策略（零 Pay-to-Win）
 		powerBonus = 50
 		waterBonus = 50
 		syn = domain.CitySynergy{}
@@ -225,7 +264,8 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 		maxWaves = 1
 		remainMs = 90000
 		rerolls = 0
-		synTags = []string{"演武公平归一化：攻防数值完全平衡"}
+		banWindowMs = 15000
+		synTags = []string{"演武公平归一化：攻防数值完全平衡（支持开局15秒同步暗Ban 1技与免费切阵法）"}
 	} else {
 		if syn.ThunderHastePct > 0 {
 			synTags = append(synTags, fmt.Sprintf("城池电厂：雷塔攻速+%d%%", syn.ThunderHastePct))
@@ -242,6 +282,16 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 		if affixID != "normal" {
 			synTags = append(synTags, "房间词缀："+affixLabel)
 		}
+		synTags = append(synTags, fmt.Sprintf("本周天象：%s（%s）", weeklyAffix.Title, weeklyAffix.PlayerBoost))
+		if mode == "festival_beast" {
+			synTags = append(synTags, "瑞兽迎春：零体力零门票 · 累计3胜永久解锁春节瑞兽徽章（提前化解瑞兽重踏可获额外灵力）")
+		}
+	}
+	initCoreShield := 0
+	dizaiGranted := false
+	if defForm.ID == "dizai" {
+		initCoreShield = 40
+		dizaiGranted = true
 	}
 	sharedTheme := strings.TrimSpace(req.SharedThemeID)
 	sharedThemeBy := ""
@@ -265,6 +315,16 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 		mode:                mode,
 		roomAffix:           affixID,
 		roomAffixLabel:      affixLabel,
+		weeklyAffix:         weeklyAffix,
+		openBackfill:        openBackfill,
+		defenderFormation:   defForm.ID,
+		attackerFormation:   "tianfu",
+		dizaiOpeningGranted: dizaiGranted,
+		coreShield:          initCoreShield,
+		banWindowMs:         banWindowMs,
+		bannedSkills:        make(map[string]bool),
+		teamBanned:          make(map[string]bool),
+		telegraphCooldownMs: 4500,
 		cityID:              req.CityID,
 		cityName:            req.CityName,
 		hostPlayerID:        hostID,
@@ -356,6 +416,18 @@ func (a *DefenseRoomActor) WithdrawEndless(s *Session) {
 	a.send(mWithdrawEndless{session: s})
 }
 
+func (a *DefenseRoomActor) SelectFormation(s *Session, formationID string) {
+	a.send(mSelectFormation{session: s, formationID: formationID})
+}
+
+func (a *DefenseRoomActor) BanSkill(s *Session, skillID string) {
+	a.send(mBanSkill{session: s, skillID: skillID})
+}
+
+func (a *DefenseRoomActor) Surrender(s *Session) {
+	a.send(mSurrender{session: s})
+}
+
 func (a *DefenseRoomActor) StartMatch(s *Session) {
 	a.send(mStartMatch{session: s})
 }
@@ -444,6 +516,12 @@ func (a *DefenseRoomActor) loop() {
 				if a.mode == "endless_wave" && a.status == "running" {
 					a.finishMatch(true, "defender")
 				}
+			case mSelectFormation:
+				a.handleSelectFormation(m.session, m.formationID)
+			case mBanSkill:
+				a.handleBanSkill(m.session, m.skillID)
+			case mSurrender:
+				a.handleSurrender(m.session)
 			case mStartMatch:
 				if a.status == "waiting" {
 					a.status = "running"
@@ -478,7 +556,7 @@ func (a *DefenseRoomActor) loop() {
 
 func (a *DefenseRoomActor) handleJoin(s *Session) {
 	team := strings.ToLower(strings.TrimSpace(s.Team))
-	if a.mode == "coop_wave" || a.mode == "endless_wave" {
+	if a.mode != "pvp_duel" {
 		team = "defender"
 	} else if team != "attacker" && team != "defender" {
 		// PvP 演武：房主默认守方，首位非房主加入默认攻方，随时可切阵营
@@ -607,6 +685,77 @@ func (a *DefenseRoomActor) handlePlaceTower(s *Session, req domain.PlaceTowerPay
 	a.broadcastState()
 }
 
+func (a *DefenseRoomActor) handleSelectFormation(s *Session, formationID string) {
+	if a.status != "running" {
+		return
+	}
+	p := a.players[s.PlayerID]
+	if p == nil {
+		return
+	}
+	// 协同/无尽/瑞兽前 2 波可免费切阵，PvP 演武开局 15 秒准备窗内免费切阵
+	if a.mode == "pvp_duel" && a.banWindowMs <= 0 {
+		a.sendError(s, "FORMATION_LOCKED", "演武准备期已结束，本局阵法已锁定")
+		return
+	}
+	if a.mode != "pvp_duel" && a.currentWave > 2 {
+		a.sendError(s, "FORMATION_LOCKED", "第 2 波后阵法已定型，无法再切换")
+		return
+	}
+	spec := sim.NormalizeFormation(formationID)
+	if p.Team == "attacker" {
+		a.attackerFormation = spec.ID
+	} else {
+		a.defenderFormation = spec.ID
+		if spec.ID == "dizai" && !a.dizaiOpeningGranted {
+			a.coreShield += 40
+			a.dizaiOpeningGranted = true
+		}
+	}
+	a.broadcastState()
+}
+
+func (a *DefenseRoomActor) handleBanSkill(s *Session, skillID string) {
+	if a.status != "running" || a.mode != "pvp_duel" {
+		return
+	}
+	if a.banWindowMs <= 0 {
+		a.sendError(s, "BAN_WINDOW_CLOSED", "开局 15 秒同步暗 Ban 窗口已结束")
+		return
+	}
+	p := a.players[s.PlayerID]
+	if p == nil {
+		return
+	}
+	if a.teamBanned[p.Team] {
+		a.sendError(s, "TEAM_ALREADY_BANNED", "己方本局已使用 1 个禁选位")
+		return
+	}
+	id := strings.ToLower(strings.TrimSpace(skillID))
+	if !sim.IsBannablePvpTarget(id) {
+		a.sendError(s, "INVALID_BAN_TARGET", "基础三座防御塔永久豁免禁选，仅可禁战术技或重装妖将")
+		return
+	}
+	a.teamBanned[p.Team] = true
+	a.bannedSkills[id] = true
+	a.broadcastState()
+}
+
+func (a *DefenseRoomActor) handleSurrender(s *Session) {
+	if a.status != "running" || a.mode != "pvp_duel" {
+		return
+	}
+	p := a.players[s.PlayerID]
+	if p == nil {
+		return
+	}
+	if p.Team == "defender" {
+		a.finishMatch(false, "attacker")
+	} else {
+		a.finishMatch(true, "defender")
+	}
+}
+
 func (a *DefenseRoomActor) handleCastSkill(s *Session, req domain.CastSkillPayload) {
 	if a.status != "running" {
 		return
@@ -616,42 +765,75 @@ func (a *DefenseRoomActor) handleCastSkill(s *Session, req domain.CastSkillPaylo
 		a.sendError(s, "DEFENDER_ONLY", "仅守城阵营可施放护城阵法")
 		return
 	}
+	skill := strings.ToLower(strings.TrimSpace(req.Skill))
+	if a.mode == "pvp_duel" && a.bannedSkills[skill] {
+		a.sendError(s, "SKILL_BANNED", "该战术技已在本局演武中被封禁")
+		return
+	}
+	costPct := 100
+	if a.defenderFormation == "yunchui" {
+		costPct -= 20
+	}
+	if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "water" {
+		costPct -= 20
+	}
+	if costPct < 50 {
+		costPct = 50
+	}
+	calcCost := func(base int) int {
+		c := base * costPct / 100
+		if c < 10 {
+			return 10
+		}
+		return c
+	}
+
 	core := a.roadPath[len(a.roadPath)-1]
-	switch strings.ToLower(strings.TrimSpace(req.Skill)) {
+	switch skill {
 	case "shield":
-		if p.Spirit < 35 {
-			a.sendError(s, "INSUFFICIENT_SPIRIT", "护城结界需 35 灵力")
+		cost := calcCost(35)
+		if p.Spirit < cost {
+			a.sendError(s, "INSUFFICIENT_SPIRIT", fmt.Sprintf("护城结界需 %d 灵力", cost))
 			return
 		}
-		p.Spirit -= 35
+		p.Spirit -= cost
 		dur := 6000
 		if a.activeBlessings["jade_bastion"] {
 			dur += 3000
 		}
-		a.shieldMs = dur
+		a.shieldMs = maxInt(a.shieldMs, dur)
+		if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "earth" {
+			a.coreShield += 35
+		}
+		// 瑞兽迎春重踏预警化解：在瑞兽蓄力期间施放护城结界直接成功破招！
+		if a.mode == "festival_beast" && a.telegraphRemainMs > 0 {
+			a.completeFestivalParry(core)
+		}
 		p.Score += 20
 		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{Kind: "shield", FromX: core.X, FromY: core.Y, ToX: core.X, ToY: core.Y})
 	case "repair":
-		if p.Spirit < 40 {
-			a.sendError(s, "INSUFFICIENT_SPIRIT", "紧急抢修需 40 灵力")
+		cost := calcCost(40)
+		if p.Spirit < cost {
+			a.sendError(s, "INSUFFICIENT_SPIRIT", fmt.Sprintf("紧急抢修需 %d 灵力", cost))
 			return
 		}
-		p.Spirit -= 40
+		p.Spirit -= cost
 		baseHeal := 55 + a.waterBonus/4
 		heal := baseHeal * (100 + a.synergy.RepairBoostPct) / 100
 		a.cityHP = clampInt(a.cityHP+heal, 0, a.maxCityHP)
 		p.Score += 20
 		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{Kind: "repair", FromX: core.X, FromY: core.Y, ToX: core.X, ToY: core.Y, Damage: heal})
 	case "reinforce":
-		if p.Spirit < 30 {
-			a.sendError(s, "INSUFFICIENT_SPIRIT", "灵力驰援需 30 灵力")
+		cost := calcCost(30)
+		if p.Spirit < cost {
+			a.sendError(s, "INSUFFICIENT_SPIRIT", fmt.Sprintf("灵力驰援需 %d 灵力", cost))
 			return
 		}
-		p.Spirit -= 30
+		p.Spirit -= cost
 		a.reinforceMs = 6000
 		for _, pl := range a.players {
 			if pl.Team == "defender" {
-				pl.Spirit += 28
+				pl.Spirit = clampInt(pl.Spirit+28, 0, 400)
 			}
 		}
 		p.Score += 25
@@ -659,6 +841,29 @@ func (a *DefenseRoomActor) handleCastSkill(s *Session, req domain.CastSkillPaylo
 	default:
 		a.sendError(s, "INVALID_SKILL", "未知守城阵法技能")
 		return
+	}
+
+	// 木·灵脉涤尘周：施放主动技能返还 12 点灵力
+	if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "wood" {
+		p.Spirit = clampInt(p.Spirit+12, 0, 400)
+	}
+	// 水奇策·灵术回响：每第 3 次主动技能免费触发 55% 效果回响
+	a.skillCastCount++
+	if a.activeBlessings["boon_water_echo"] && a.skillCastCount%3 == 0 {
+		switch skill {
+		case "shield":
+			a.shieldMs += 3300
+			a.coreShield += 25
+		case "repair":
+			a.cityHP = clampInt(a.cityHP+35, 0, a.maxCityHP)
+		case "reinforce":
+			for _, pl := range a.players {
+				if pl.Team == "defender" {
+					pl.Spirit = clampInt(pl.Spirit+16, 0, 400)
+				}
+			}
+		}
+		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{Kind: "echo", FromX: core.X, FromY: core.Y, ToX: core.X, ToY: core.Y})
 	}
 	a.broadcastState()
 }
@@ -676,8 +881,13 @@ func (a *DefenseRoomActor) handleDispatchAssault(s *Session, req domain.Dispatch
 		a.sendError(s, "ATTACKER_ONLY", "仅攻城阵营可调遣妖军进攻")
 		return
 	}
-	spec, ok := sim.EnemyCatalog[strings.ToLower(strings.TrimSpace(req.Kind))]
-	if !ok {
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if a.bannedSkills[kind] {
+		a.sendError(s, "UNIT_BANNED", "该攻城妖魔已在本局演武中被封禁")
+		return
+	}
+	spec, ok := sim.EnemyCatalog[kind]
+	if !ok || spec.DispatchCost <= 0 {
 		a.sendError(s, "INVALID_UNIT", "未知攻城单位")
 		return
 	}
@@ -699,7 +909,7 @@ func (a *DefenseRoomActor) handleDispatchAssault(s *Session, req domain.Dispatch
 }
 
 func (a *DefenseRoomActor) handleChooseBlessing(s *Session, blessingID string) {
-	if a.status != "running" || (a.mode != "coop_wave" && a.mode != "endless_wave") || len(a.pendingBlessings) == 0 {
+	if a.status != "running" || a.mode == "pvp_duel" || len(a.pendingBlessings) == 0 {
 		return
 	}
 	p := a.players[s.PlayerID]
@@ -739,7 +949,7 @@ func (a *DefenseRoomActor) handleChooseBlessing(s *Session, blessingID string) {
 }
 
 func (a *DefenseRoomActor) handleRerollBlessing(s *Session) {
-	if a.status != "running" || (a.mode != "coop_wave" && a.mode != "endless_wave") || len(a.pendingBlessings) == 0 {
+	if a.status != "running" || a.mode == "pvp_duel" || len(a.pendingBlessings) == 0 {
 		return
 	}
 	p := a.players[s.PlayerID]
@@ -758,7 +968,7 @@ func (a *DefenseRoomActor) handleRerollBlessing(s *Session) {
 
 // handleSkipBlessing 跳过祝福换灵力（补齐「选 / 重随 / 跳过」策略博弈，绝不卡节奏）
 func (a *DefenseRoomActor) handleSkipBlessing(s *Session) {
-	if a.status != "running" || (a.mode != "coop_wave" && a.mode != "endless_wave") || len(a.pendingBlessings) == 0 {
+	if a.status != "running" || a.mode == "pvp_duel" || len(a.pendingBlessings) == 0 {
 		return
 	}
 	p := a.players[s.PlayerID]
@@ -818,20 +1028,30 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		return
 	}
 	dtSec := float64(dtMs) / 1000.0
+	if a.banWindowMs > 0 {
+		a.banWindowMs = maxInt(0, a.banWindowMs-dtMs)
+	}
+	prevShieldMs := a.shieldMs
 	if a.shieldMs > 0 {
 		a.shieldMs = maxInt(0, a.shieldMs-dtMs)
+		if prevShieldMs > 0 && a.shieldMs == 0 && a.activeBlessings["boon_fire_shield_blast"] {
+			a.triggerShieldBlast()
+		}
 	}
 	if a.reinforceMs > 0 {
 		a.reinforceMs = maxInt(0, a.reinforceMs-dtMs)
 	}
 	a.remainMs = maxInt(0, a.remainMs-dtMs)
 
-	// 1. 灵力/妖力自然回复
+	// 1. 灵力/妖力自然回复（风扬阵额外 +2/s）
 	a.spiritRegenAccMs += dtMs
 	if a.spiritRegenAccMs >= 1000 {
 		a.spiritRegenAccMs -= 1000
 		defRegen := 5 + a.powerBonus/25
 		if a.activeBlessings["spirit_spring"] {
+			defRegen += 2
+		}
+		if a.defenderFormation == "fengyang" {
 			defRegen += 2
 		}
 		for _, p := range a.players {
@@ -843,8 +1063,22 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		}
 	}
 
-	// 2. 协同守城 / 无尽守城波次推进（每波清场后弹出二选一道家祝福，6秒后若未选则自动继续绝不卡人）
-	if (a.mode == "coop_wave" || a.mode == "endless_wave") && len(a.pendingSpawns) == 0 && len(a.enemies) == 0 {
+	// 1.5 木·灵脉涤尘周：石傀/妖将每 5 秒自愈 3%
+	if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "wood" && len(a.enemies) > 0 {
+		a.woodRegenAccMs += dtMs
+		if a.woodRegenAccMs >= 5000 {
+			a.woodRegenAccMs -= 5000
+			for _, e := range a.enemies {
+				if e.data.HP > 0 && e.data.Kind != "imp" {
+					heal := maxInt(1, e.data.MaxHP*3/100)
+					e.data.HP = clampInt(e.data.HP+heal, 1, e.data.MaxHP)
+				}
+			}
+		}
+	}
+
+	// 2. 协同守城 / 无尽守城 / 瑞兽迎春波次推进（借鉴 xuanming 按参战人数动态缩放怪潮，绝不强迫凑满 4 人）
+	if a.mode != "pvp_duel" && len(a.pendingSpawns) == 0 && len(a.enemies) == 0 {
 		if a.currentWave >= a.maxWaves {
 			a.finishMatch(true, "defender")
 			return
@@ -858,7 +1092,14 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		if a.waveCooldownMs <= 0 {
 			a.pendingBlessings = nil
 			a.currentWave++
-			for _, sp := range sim.CoopWavePlan(a.currentWave) {
+			defCnt := a.activeDefenderCount()
+			var plan []sim.WaveSpawn
+			if a.mode == "festival_beast" {
+				plan = sim.FestivalBeastWavePlan(a.currentWave, defCnt)
+			} else {
+				plan = sim.ScaledCoopWavePlan(a.currentWave, defCnt)
+			}
+			for _, sp := range plan {
 				for i := 0; i < sp.Count; i++ {
 					a.pendingSpawns = append(a.pendingSpawns, sp.Kind)
 				}
@@ -878,10 +1119,17 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		}
 	}
 
-	// 4. 防御阵塔寻敌、城建联动词条与元素联动（水雷感电 / 水火灼烧）
+	// 4. 防御阵塔寻敌、城建联动、五行阵法、周常五行天象与机制奇策
 	speedMult := 1.0
 	if a.reinforceMs > 0 {
-		speedMult = 1.4
+		speedMult *= 1.4
+	}
+	if a.defenderFormation == "fengyang" {
+		speedMult *= 1.2
+	}
+	pvpDefCounterPct := 0
+	if a.mode == "pvp_duel" {
+		pvpDefCounterPct = sim.FormationCounterPct(a.defenderFormation, a.attackerFormation)
 	}
 	for _, tr := range a.towers {
 		if tr.cooldownMs > 0 {
@@ -891,13 +1139,39 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 			}
 		}
 		spec := sim.TowerCatalog[tr.data.Kind]
-		target := a.findTargetInRange(float64(tr.data.X), float64(tr.data.Y), spec.Range)
+		rng := spec.Range
+		if tr.data.Kind == "thunder" && a.defenderFormation == "tianfu" {
+			rng += 0.5
+		}
+		target := a.findTargetInRange(float64(tr.data.X), float64(tr.data.Y), rng)
 		if target == nil {
 			continue
 		}
 		dmg := int(float64(spec.Damage) * (1.0 + 0.35*float64(tr.data.Level-1)))
-		if tr.data.Kind == "fire" && a.activeBlessings["fire_blazing"] {
-			dmg = dmg * 130 / 100
+		if tr.data.Kind == "thunder" {
+			if a.defenderFormation == "tianfu" {
+				dmg = dmg * 115 / 100
+			}
+			if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "metal" {
+				dmg = dmg * 115 / 100
+			}
+		}
+		if tr.data.Kind == "fire" {
+			if a.activeBlessings["fire_blazing"] {
+				dmg = dmg * 130 / 100
+			}
+			if a.defenderFormation == "huyi" {
+				dmg = dmg * 125 / 100
+			}
+			if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "fire" {
+				dmg = dmg * 120 / 100
+			}
+		}
+		if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "earth" && a.shieldMs > 0 {
+			dmg = dmg * 110 / 100
+		}
+		if pvpDefCounterPct > 0 {
+			dmg = dmg * (100 + pvpDefCounterPct) / 100
 		}
 		cdMs := spec.CooldownMs
 		if tr.data.Kind == "thunder" && a.synergy.ThunderHastePct > 0 {
@@ -910,6 +1184,12 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		if tr.data.Kind == "water" {
 			if a.synergy.WaterSlowPct > 0 {
 				slowMs = slowMs * (100 + a.synergy.WaterSlowPct) / 100
+			}
+			if a.defenderFormation == "yunchui" {
+				slowMs = slowMs * 135 / 100
+			}
+			if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "water" {
+				slowMs = slowMs * 125 / 100
 			}
 			if a.activeBlessings["water_frost"] {
 				slowMs = slowMs * 140 / 100
@@ -944,6 +1224,9 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 						if a.activeBlessings["fire_blazing"] {
 							scorchPct = 140
 						}
+						if a.defenderFormation == "huyi" {
+							scorchPct += 15
+						}
 						hitDmg = hitDmg * scorchPct / 100
 						triggeredScorch = true
 					}
@@ -957,6 +1240,16 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 			}
 		} else {
 			a.damageEnemy(target, dmg, slowMs, tr.data.OwnerID)
+			// 金奇策·暴击溅射：雷霆阵塔命中时向 3 格内另一名存活妖魔溅射 40% 真伤
+			if tr.data.Kind == "thunder" && a.activeBlessings["boon_metal_splash"] {
+				splashDmg := maxInt(1, dmg*40/100)
+				for _, other := range a.enemies {
+					if other.data.EnemyID != target.data.EnemyID && other.data.HP > 0 && dist2D(other.data.X, other.data.Y, target.data.X, target.data.Y) <= 3.0 {
+						a.damageEnemy(other, splashDmg, 0, tr.data.OwnerID)
+						break
+					}
+				}
+			}
 		}
 
 		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{
@@ -967,6 +1260,11 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 			ToY:    target.data.Y,
 			Damage: reportedDmg,
 		})
+	}
+
+	// 4.5 瑞兽迎春重踏预警与化解判定
+	if a.mode == "festival_beast" {
+		a.stepFestivalTelegraph(dtMs)
 	}
 
 	// 5. 推进敌军沿城内道路向城防核心行进
@@ -983,18 +1281,19 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		if a.roomAffix == "thunder_storm" {
 			spd *= 1.15
 		}
+		if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "water" {
+			spd *= 1.08
+		}
+		if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "fire" && (e.data.Kind == "boss" || e.data.Kind == "nian_boss") && e.data.HP*100 <= e.data.MaxHP*60 {
+			spd *= 1.18
+		}
 		if e.data.Slowed {
 			spd *= 0.55
 		}
 		a.advanceEnemyAlongPath(e, spd*dtSec)
 		if e.data.PathIndex >= len(a.roadPath)-1 {
-			dmg := e.spec.CoreDamage
-			if a.shieldMs > 0 {
-				dmg = maxInt(1, dmg/2)
-			}
-			a.cityHP = maxInt(0, a.cityHP-dmg)
 			delete(a.enemies, id)
-			if a.cityHP <= 0 {
+			if a.applyCoreDamage(e.spec.CoreDamage) {
 				a.finishMatch(false, "attacker")
 				return
 			}
@@ -1006,10 +1305,130 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		a.finishMatch(true, "defender")
 		return
 	}
-	// 协同守城击退全部 5 波胜利判定
-	if a.mode == "coop_wave" && a.currentWave >= a.maxWaves && len(a.pendingSpawns) == 0 && len(a.enemies) == 0 {
+	// 协同守城 / 瑞兽迎春击退全部波次胜利判定
+	if (a.mode == "coop_wave" || a.mode == "festival_beast") && a.currentWave >= a.maxWaves && len(a.pendingSpawns) == 0 && len(a.enemies) == 0 {
 		a.finishMatch(true, "defender")
 		return
+	}
+}
+
+func (a *DefenseRoomActor) activeDefenderCount() int {
+	cnt := 0
+	for _, s := range a.sessions {
+		if s.Team != "attacker" {
+			cnt++
+		}
+	}
+	if cnt < 1 {
+		cnt = 1
+	}
+	return cnt
+}
+
+// applyCoreDamage 统一结算城防受击（阵法减伤 / 结界减半 / 玄玉盾吸收 / 火奇策破盾反炸 / 土奇策危急玄盾）
+func (a *DefenseRoomActor) applyCoreDamage(rawDmg int) bool {
+	dmg := rawDmg
+	if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "earth" {
+		dmg = dmg * 110 / 100
+	}
+	if a.mode == "pvp_duel" && sim.FormationCounterPct(a.attackerFormation, a.defenderFormation) > 0 {
+		dmg = dmg * 105 / 100
+	}
+	if a.defenderFormation == "dizai" {
+		dmg = maxInt(1, dmg*90/100)
+	}
+	if a.shieldMs > 0 {
+		dmg = maxInt(1, dmg/2)
+	}
+	if a.coreShield > 0 {
+		if a.coreShield >= dmg {
+			a.coreShield -= dmg
+			dmg = 0
+		} else {
+			dmg -= a.coreShield
+			a.coreShield = 0
+		}
+		if a.coreShield == 0 && a.activeBlessings["boon_fire_shield_blast"] {
+			a.triggerShieldBlast()
+		}
+	}
+	a.cityHP = maxInt(0, a.cityHP-dmg)
+	if a.cityHP > 0 && a.cityHP*100 <= a.maxCityHP*35 && a.activeBlessings["boon_earth_clutch_shield"] && !a.clutchShieldUsed {
+		a.clutchShieldUsed = true
+		a.coreShield += 60
+		a.shieldMs = maxInt(a.shieldMs, 3000)
+		core := a.roadPath[len(a.roadPath)-1]
+		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{Kind: "shield", FromX: core.X, FromY: core.Y, ToX: core.X, ToY: core.Y, Damage: 60})
+	}
+	return a.cityHP <= 0
+}
+
+func (a *DefenseRoomActor) triggerShieldBlast() {
+	core := a.roadPath[len(a.roadPath)-1]
+	for _, e := range a.enemies {
+		if e.data.HP > 0 {
+			a.damageEnemy(e, 120, 0, a.hostPlayerID)
+		}
+	}
+	a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{Kind: "shield_blast", FromX: core.X, FromY: core.Y, ToX: core.X, ToY: core.Y, Damage: 120})
+}
+
+func (a *DefenseRoomActor) findNianBoss() *enemyRuntime {
+	for _, e := range a.enemies {
+		if e.data.Kind == "nian_boss" && e.data.HP > 0 {
+			return e
+		}
+	}
+	return nil
+}
+
+func (a *DefenseRoomActor) stepFestivalTelegraph(dtMs int) {
+	boss := a.findNianBoss()
+	if boss == nil {
+		a.telegraphRemainMs = 0
+		a.telegraphText = ""
+		a.telegraphDmgAcc = 0
+		return
+	}
+	core := a.roadPath[len(a.roadPath)-1]
+	if a.telegraphRemainMs > 0 {
+		a.telegraphRemainMs = maxInt(0, a.telegraphRemainMs-dtMs)
+		if a.telegraphRemainMs == 0 {
+			a.telegraphText = ""
+			a.telegraphDmgAcc = 0
+			// 未能化解重踏：释放冲击波撞击城防
+			if a.applyCoreDamage(28) {
+				a.finishMatch(false, "attacker")
+			}
+			a.telegraphCooldownMs = 6500
+		}
+		return
+	}
+	a.telegraphCooldownMs -= dtMs
+	if a.telegraphCooldownMs <= 0 {
+		a.telegraphRemainMs = 2500
+		a.telegraphDmgAcc = 0
+		a.telegraphText = "瑞兽蓄力重踏！2.5 秒内开护城结界或集火 180 伤害即可破招回灵！"
+		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{Kind: "parry", FromX: boss.data.X, FromY: boss.data.Y, ToX: core.X, ToY: core.Y})
+	}
+}
+
+func (a *DefenseRoomActor) completeFestivalParry(core domain.GridCoord) {
+	a.telegraphRemainMs = 0
+	a.telegraphText = ""
+	a.telegraphDmgAcc = 0
+	a.telegraphCooldownMs = 7000
+	a.parryCount++
+	for _, pl := range a.players {
+		if pl.Team == "defender" {
+			pl.Spirit = clampInt(pl.Spirit+30, 0, 400)
+			pl.Score += 45
+		}
+	}
+	if boss := a.findNianBoss(); boss != nil {
+		boss.slowRemainMs = maxInt(boss.slowRemainMs, 3000)
+		boss.data.Slowed = true
+		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{Kind: "parry", FromX: core.X, FromY: core.Y, ToX: boss.data.X, ToY: boss.data.Y, Damage: 30})
 	}
 }
 
@@ -1020,6 +1439,9 @@ func (a *DefenseRoomActor) spawnEnemy(kind string) {
 	}
 	scale := 1.0 + 0.14*float64(maxInt(0, a.currentWave-1))
 	hp := int(float64(spec.MaxHP) * scale)
+	if a.mode != "pvp_duel" && a.weeklyAffix.AffixID == "metal" {
+		hp = hp * 110 / 100
+	}
 	start := a.roadPath[0]
 	a.seq++
 	eid := fmt.Sprintf("en_%s_%d", a.roomID, a.seq)
@@ -1059,6 +1481,7 @@ func (a *DefenseRoomActor) damageEnemy(e *enemyRuntime, dmg, slowMs int, killerI
 	if e.data.HP <= 0 {
 		return
 	}
+	wasSlowed := e.data.Slowed
 	e.data.HP -= dmg
 	if slowMs > 0 {
 		if slowMs > e.slowRemainMs {
@@ -1066,7 +1489,23 @@ func (a *DefenseRoomActor) damageEnemy(e *enemyRuntime, dmg, slowMs int, killerI
 		}
 		e.data.Slowed = true
 	}
+	// 瑞兽迎春：蓄力期间集火打够 180 伤害也可破招！
+	if a.mode == "festival_beast" && e.data.Kind == "nian_boss" && a.telegraphRemainMs > 0 {
+		a.telegraphDmgAcc += dmg
+		if a.telegraphDmgAcc >= 180 {
+			a.completeFestivalParry(a.roadPath[len(a.roadPath)-1])
+		}
+	}
 	if e.data.HP <= 0 {
+		// 木奇策·寒毒传染：减速目标阵亡时向 2.5 格内周边妖魔传染 2 秒减速
+		if wasSlowed && a.activeBlessings["boon_wood_spread"] {
+			for _, other := range a.enemies {
+				if other.data.EnemyID != e.data.EnemyID && other.data.HP > 0 && dist2D(other.data.X, other.data.Y, e.data.X, e.data.Y) <= 2.5 {
+					other.slowRemainMs = maxInt(other.slowRemainMs, 2000)
+					other.data.Slowed = true
+				}
+			}
+		}
 		a.totalKills++
 		gain := e.spec.KillSpirit
 		if a.roomAffix == "wealth_rain" {
@@ -1150,9 +1589,14 @@ func (a *DefenseRoomActor) finishMatch(defenderVictory bool, winnerTeam string) 
 		WinnerTeam:      winnerTeam,
 		WavesCleared:    wavesCleared,
 		TotalKills:      a.totalKills,
+		ParryCount:      a.parryCount,
 		RewardSilver:    rewardSilver,
 		RewardHonor:     rewardHonor,
 		SummaryText:     summary,
+	}
+	participants := make([]string, 0, len(a.players))
+	for pid := range a.players {
+		participants = append(participants, pid)
 	}
 	a.broadcastState()
 	a.broadcast("match_result", res)
@@ -1160,28 +1604,31 @@ func (a *DefenseRoomActor) finishMatch(defenderVictory bool, winnerTeam string) 
 		a.roomID, a.mode, defenderVictory, a.totalKills, rewardSilver, rewardHonor)
 
 	if a.cityNodeURL != "" && a.cityID != "" && a.tokens != nil {
-		go a.postSettlement(res)
+		go a.postSettlement(res, participants)
 	}
 }
 
-func (a *DefenseRoomActor) postSettlement(res domain.MatchResultEvent) {
+func (a *DefenseRoomActor) postSettlement(res domain.MatchResultEvent, participants []string) {
 	headline := "护城大阵联防大捷"
 	if a.mode == "pvp_duel" {
 		headline = "云间城主演武战报"
+	} else if a.mode == "festival_beast" && res.DefenderVictory {
+		headline = "瑞兽迎春破阵告捷"
 	} else if !res.DefenderVictory {
 		headline = "城防天劫修缮通告"
 	}
 	canonical := fmt.Sprintf("%s|%s|%s|%t|%d|%d|%d", res.MatchID, res.CityID, res.Mode, res.DefenderVictory, res.WavesCleared, res.RewardSilver, res.RewardHonor)
 	cb := domain.DefenseSettleCallback{
-		MatchID:      res.MatchID,
-		CityID:       res.CityID,
-		Mode:         res.Mode,
-		Victory:      res.DefenderVictory,
-		WavesCleared: res.WavesCleared,
-		RewardSilver: res.RewardSilver,
-		RewardHonor:  res.RewardHonor,
-		Headline:     headline,
-		Signature:    a.tokens.SignMessage(canonical),
+		MatchID:        res.MatchID,
+		CityID:         res.CityID,
+		Mode:           res.Mode,
+		Victory:        res.DefenderVictory,
+		WavesCleared:   res.WavesCleared,
+		RewardSilver:   res.RewardSilver,
+		RewardHonor:    res.RewardHonor,
+		Headline:       headline,
+		ParticipantIDs: participants,
+		Signature:      a.tokens.SignMessage(canonical),
 	}
 	raw, err := json.Marshal(cb)
 	if err != nil {
@@ -1206,23 +1653,26 @@ func (a *DefenseRoomActor) buildSummary() domain.DefenseRoomSummary {
 		}
 	}
 	return domain.DefenseRoomSummary{
-		RoomID:        a.roomID,
-		InviteCode:    a.inviteCode,
-		Mode:          a.mode,
-		RoomAffix:     a.roomAffix,
-		CityID:        a.cityID,
-		CityName:      a.cityName,
-		HostPlayerID:  a.hostPlayerID,
-		HostName:      a.hostName,
-		SharedThemeID: a.sharedThemeID,
-		SharedThemeBy: a.sharedThemeBy,
-		Status:        a.status,
-		CurrentWave:   a.currentWave,
-		MaxWaves:      a.maxWaves,
-		CityHP:        a.cityHP,
-		MaxCityHP:     a.maxCityHP,
-		DefenderCount: defCnt,
-		AttackerCount: atkCnt,
+		RoomID:           a.roomID,
+		InviteCode:       a.inviteCode,
+		Mode:             a.mode,
+		RoomAffix:        a.roomAffix,
+		WeeklyAffixID:    a.weeklyAffix.AffixID,
+		WeeklyAffixTitle: a.weeklyAffix.Title,
+		OpenBackfill:     a.openBackfill,
+		CityID:           a.cityID,
+		CityName:         a.cityName,
+		HostPlayerID:     a.hostPlayerID,
+		HostName:         a.hostName,
+		SharedThemeID:    a.sharedThemeID,
+		SharedThemeBy:    a.sharedThemeBy,
+		Status:           a.status,
+		CurrentWave:      a.currentWave,
+		MaxWaves:         a.maxWaves,
+		CityHP:           a.cityHP,
+		MaxCityHP:        a.maxCityHP,
+		DefenderCount:    defCnt,
+		AttackerCount:    atkCnt,
 	}
 }
 
@@ -1243,6 +1693,10 @@ func (a *DefenseRoomActor) buildSnapshot() domain.BattleStateSnapshot {
 	for id := range a.activeBlessings {
 		activeBless = append(activeBless, id)
 	}
+	banned := make([]string, 0, len(a.bannedSkills))
+	for id := range a.bannedSkills {
+		banned = append(banned, id)
+	}
 	fx := a.pendingEffects
 	a.pendingEffects = nil
 
@@ -1252,6 +1706,18 @@ func (a *DefenseRoomActor) buildSnapshot() domain.BattleStateSnapshot {
 		Mode:                a.mode,
 		RoomAffix:           a.roomAffix,
 		RoomAffixLabel:      a.roomAffixLabel,
+		WeeklyAffixID:       a.weeklyAffix.AffixID,
+		WeeklyAffixTitle:    a.weeklyAffix.Title,
+		WeeklyAffixDesc:     a.weeklyAffix.PlayerBoost + " / " + a.weeklyAffix.EnemyTwist,
+		OpenBackfill:        a.openBackfill,
+		DefenderFormation:   a.defenderFormation,
+		AttackerFormation:   a.attackerFormation,
+		CoreShield:          a.coreShield,
+		BannedSkills:        banned,
+		BanWindowSeconds:    (a.banWindowMs + 999) / 1000,
+		TelegraphText:       a.telegraphText,
+		TelegraphRemainMs:   a.telegraphRemainMs,
+		ParryCount:          a.parryCount,
 		CityID:              a.cityID,
 		CityName:            a.cityName,
 		SharedThemeID:       a.sharedThemeID,
@@ -1346,11 +1812,14 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-// DefenseHub 管理本战斗服节点上的全部活跃守城与演武房间 Actor（支持 6 位邀请码一键拉好友入房）
+// DefenseHub 管理本战斗服节点上的全部活跃守城与演武房间 Actor（支持 6 位邀请码 + 一键秒排/补位 + 公平演武匹配）
 type DefenseHub struct {
 	mu          sync.RWMutex
 	rooms       map[string]*DefenseRoomActor
 	byCode      map[string]*DefenseRoomActor
+	pvpQueue    []*pvpQueueTicket
+	pvpMatched  map[string]pvpMatchedResult
+	nowFunc     func() time.Time
 	tickMs      int
 	cityNodeURL string
 	tokens      *auth.TokenManager
@@ -1364,10 +1833,29 @@ func NewDefenseHub(tickMs int, cityNodeURL string, tokens *auth.TokenManager) *D
 	return &DefenseHub{
 		rooms:       make(map[string]*DefenseRoomActor),
 		byCode:      make(map[string]*DefenseRoomActor),
+		pvpMatched:  make(map[string]pvpMatchedResult),
+		nowFunc:     time.Now,
 		tickMs:      tickMs,
 		cityNodeURL: cityNodeURL,
 		tokens:      tokens,
 	}
+}
+
+func (h *DefenseHub) SetNowFunc(fn func() time.Time) {
+	h.mu.Lock()
+	if fn != nil {
+		h.nowFunc = fn
+	} else {
+		h.nowFunc = time.Now
+	}
+	h.mu.Unlock()
+}
+
+func (h *DefenseHub) now() time.Time {
+	if h.nowFunc != nil {
+		return h.nowFunc()
+	}
+	return time.Now()
 }
 
 func generateInviteCode(seq int64) string {

@@ -11,7 +11,9 @@ import (
 	"defense_node/internal/actor"
 	"defense_node/internal/auth"
 	"defense_node/internal/domain"
+	"defense_node/internal/sim"
 	"defense_node/internal/ws"
+	"time"
 )
 
 // Server 为独立实时多人守城/演武战服提供跨平台 HTTP + WebSocket 接入（兼容 PC/Android/iOS/WebGL/微信小游戏）
@@ -42,18 +44,113 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/healthz", s.handleHealth)
+	s.mux.HandleFunc("/api/v1/defense/rotation", s.handleRotation)
+	s.mux.HandleFunc("/api/v1/defense/quickmatch", s.handleQuickMatch)
+	s.mux.HandleFunc("/api/v1/defense/quickmatch/status", s.handleQuickMatchStatus)
+	s.mux.HandleFunc("/api/v1/defense/quickmatch/cancel", s.handleQuickMatchCancel)
 	s.mux.HandleFunc("/api/v1/defense/rooms", s.handleRooms)
 	s.mux.HandleFunc("/ws/defense", s.handleDefenseWS)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	wa := sim.ResolveWeeklyWuxingAffix(time.Now())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"node_id": s.nodeID,
-		"service": "yunjian-defense-node",
-		"version": "0.2.0",
-		"modes":   []string{"coop_wave", "endless_wave", "pvp_duel"},
+		"ok":           true,
+		"node_id":      s.nodeID,
+		"service":      "yunjian-defense-node",
+		"version":      "0.3.0",
+		"modes":        []string{"coop_wave", "endless_wave", "festival_beast", "pvp_duel"},
+		"weekly_affix": wa.AffixID,
 	})
+}
+
+func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	wa := sim.ResolveWeeklyWuxingAffix(time.Now())
+	forms := make([]domain.FormationOptionDto, 0, len(sim.FormationCatalog))
+	for _, f := range sim.FormationCatalog {
+		forms = append(forms, domain.FormationOptionDto{
+			FormationID: f.ID,
+			Name:        f.Name,
+			Element:     f.Element,
+			CountersID:  f.CountersID,
+			Description: f.Description,
+		})
+	}
+	writeJSON(w, http.StatusOK, domain.DefenseRotationResponse{
+		Ok: true,
+		WeeklyAffix: domain.WeeklyAffixDto{
+			AffixID:        wa.AffixID,
+			Element:        wa.Element,
+			Title:          wa.Title,
+			PlayerBoost:    wa.PlayerBoost,
+			EnemyTwist:     wa.EnemyTwist,
+			WeekIndex:      wa.WeekIndex,
+			NextRotateUnix: wa.NextRotateUnix,
+		},
+		Formations:    forms,
+		Modes:         []string{"coop_wave", "endless_wave", "festival_beast", "pvp_duel"},
+		PvpBanTargets: []string{"shield", "repair", "reinforce", "golem", "boss"},
+		ZeroPayToWin:  true,
+	})
+}
+
+func (s *Server) resolveWsURL(r *http.Request) string {
+	if s.publicWsURL != "" {
+		return s.publicWsURL
+	}
+	scheme := "ws"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "wss"
+	}
+	return fmt.Sprintf("%s://%s/ws/defense", scheme, r.Host)
+}
+
+func (s *Server) handleQuickMatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req domain.QuickMatchRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.QuickMatchResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	resp := s.hub.QuickMatch(claims.PlayerID, claims.Nickname, claims.AvatarID, req, s.resolveWsURL(r))
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleQuickMatchStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	resp := s.hub.QuickMatchStatus(claims.PlayerID, s.resolveWsURL(r))
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleQuickMatchCancel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	canceled := s.hub.CancelQuickMatch(claims.PlayerID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": canceled})
 }
 
 func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
@@ -206,6 +303,18 @@ func (s *Server) handleDefenseWS(w http.ResponseWriter, r *http.Request) {
 			}
 		case "withdraw_endless":
 			room.WithdrawEndless(session)
+		case "select_formation":
+			var p domain.SelectFormationPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				room.SelectFormation(session, p.FormationID)
+			}
+		case "ban_skill":
+			var p domain.BanSkillPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				room.BanSkill(session, p.SkillID)
+			}
+		case "surrender":
+			room.Surrender(session)
 		case "start_match":
 			room.StartMatch(session)
 		}

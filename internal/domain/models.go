@@ -1,6 +1,6 @@
 package domain
 
-// 独立多人守城与演武战服协议模型（与 proto/yunjian/defense.proto 及客户端严格对齐）
+// 独立多人守城与演武战服协议模型（与 proto/yunjian/defense.proto 及 Unity JsonUtility 扁平结构严格对齐）
 
 type GridCoord struct {
 	X float64 `json:"x"`
@@ -21,9 +21,38 @@ type BlessingOption struct {
 	Description string `json:"description"`
 }
 
+type WeeklyAffixDto struct {
+	AffixID        string `json:"affixId"`
+	Element        string `json:"element"`
+	Title          string `json:"title"`
+	PlayerBoost    string `json:"playerBoost"`
+	EnemyTwist     string `json:"enemyTwist"`
+	WeekIndex      int64  `json:"weekIndex"`
+	NextRotateUnix int64  `json:"nextRotateUnix"`
+}
+
+type FormationOptionDto struct {
+	FormationID string `json:"formationId"`
+	Name        string `json:"name"`
+	Element     string `json:"element"`
+	CountersID  string `json:"countersId"`
+	Description string `json:"description"`
+}
+
+type DefenseRotationResponse struct {
+	Ok             bool                 `json:"ok"`
+	WeeklyAffix    WeeklyAffixDto       `json:"weeklyAffix"`
+	Formations     []FormationOptionDto `json:"formations"`
+	Modes          []string             `json:"modes"`
+	PvpBanTargets  []string             `json:"pvpBanTargets"`
+	ZeroPayToWin   bool                 `json:"zeroPayToWin"`
+}
+
 type CreateDefenseRoomRequest struct {
-	Mode          string      `json:"mode"` // coop_wave | endless_wave | pvp_duel
+	Mode          string      `json:"mode"`                // coop_wave | endless_wave | festival_beast | pvp_duel
 	RoomAffix     string      `json:"roomAffix,omitempty"` // normal | wealth_rain | thunder_storm
+	FormationID   string      `json:"formationId,omitempty"`
+	OpenBackfill  *bool       `json:"openBackfill,omitempty"`
 	CityID        string      `json:"cityId"`
 	CityName      string      `json:"cityName"`
 	GridWidth     int         `json:"gridWidth"`
@@ -35,24 +64,54 @@ type CreateDefenseRoomRequest struct {
 	RoadPath      []GridCoord `json:"roadPath,omitempty"`
 }
 
+type QuickMatchRequest struct {
+	Mode          string      `json:"mode"` // coop_wave | endless_wave | festival_beast | pvp_duel
+	CityID        string      `json:"cityId"`
+	CityName      string      `json:"cityName"`
+	Rating        int         `json:"rating,omitempty"` // PvP 演武匹配参考分（默认 1200）
+	FormationID   string      `json:"formationId,omitempty"`
+	PowerBonus    int         `json:"powerBonus"`
+	WaterBonus    int         `json:"waterBonus"`
+	Synergy       CitySynergy `json:"synergy"`
+	SharedThemeID string      `json:"sharedThemeId,omitempty"`
+}
+
+type QuickMatchResponse struct {
+	Ok            bool                `json:"ok"`
+	Error         string              `json:"error,omitempty"`
+	Matched       bool                `json:"matched"`
+	Queued        bool                `json:"queued"`
+	Backfilled    bool                `json:"backfilled"`
+	TicketID      string              `json:"ticketId,omitempty"`
+	WaitSeconds   int                 `json:"waitSeconds"`
+	CurrentSpread int                 `json:"currentSpread"`
+	Room          *DefenseRoomSummary `json:"room,omitempty"`
+	WsURL         string              `json:"wsUrl,omitempty"`
+	AssignedTeam  string              `json:"assignedTeam,omitempty"`
+	Message       string              `json:"message,omitempty"`
+}
+
 type DefenseRoomSummary struct {
-	RoomID        string `json:"roomId"`
-	InviteCode    string `json:"inviteCode"`
-	Mode          string `json:"mode"` // coop_wave | endless_wave | pvp_duel
-	RoomAffix     string `json:"roomAffix"`
-	CityID        string `json:"cityId"`
-	CityName      string `json:"cityName"`
-	HostPlayerID  string `json:"hostPlayerId"`
-	HostName      string `json:"hostName"`
-	SharedThemeID string `json:"sharedThemeId,omitempty"`
-	SharedThemeBy string `json:"sharedThemeBy,omitempty"`
-	Status        string `json:"status"` // waiting | running | finished
-	CurrentWave   int    `json:"currentWave"`
-	MaxWaves      int    `json:"maxWaves"`
-	CityHP        int    `json:"cityHp"`
-	MaxCityHP     int    `json:"maxCityHp"`
-	DefenderCount int    `json:"defenderCount"`
-	AttackerCount int    `json:"attackerCount"`
+	RoomID           string `json:"roomId"`
+	InviteCode       string `json:"inviteCode"`
+	Mode             string `json:"mode"` // coop_wave | endless_wave | festival_beast | pvp_duel
+	RoomAffix        string `json:"roomAffix"`
+	WeeklyAffixID    string `json:"weeklyAffixId,omitempty"`
+	WeeklyAffixTitle string `json:"weeklyAffixTitle,omitempty"`
+	OpenBackfill     bool   `json:"openBackfill"`
+	CityID           string `json:"cityId"`
+	CityName         string `json:"cityName"`
+	HostPlayerID     string `json:"hostPlayerId"`
+	HostName         string `json:"hostName"`
+	SharedThemeID    string `json:"sharedThemeId,omitempty"`
+	SharedThemeBy    string `json:"sharedThemeBy,omitempty"`
+	Status           string `json:"status"` // waiting | running | finished
+	CurrentWave      int    `json:"currentWave"`
+	MaxWaves         int    `json:"maxWaves"`
+	CityHP           int    `json:"cityHp"`
+	MaxCityHP        int    `json:"maxCityHp"`
+	DefenderCount    int    `json:"defenderCount"`
+	AttackerCount    int    `json:"attackerCount"`
 }
 
 type CreateDefenseRoomResponse struct {
@@ -90,7 +149,7 @@ type DefenseTower struct {
 
 type DefenseEnemy struct {
 	EnemyID   string  `json:"enemyId"`
-	Kind      string  `json:"kind"` // imp | golem | boss
+	Kind      string  `json:"kind"` // imp | golem | boss | nian_boss
 	X         float64 `json:"x"`
 	Y         float64 `json:"y"`
 	HP        int     `json:"hp"`
@@ -100,7 +159,7 @@ type DefenseEnemy struct {
 }
 
 type AttackEffect struct {
-	Kind   string  `json:"kind"` // thunder | water | fire | combo_shock | combo_scorch | shield | repair | reinforce
+	Kind   string  `json:"kind"` // thunder | water | fire | combo_shock | combo_scorch | shield | repair | reinforce | echo | shield_blast | parry
 	FromX  float64 `json:"fromX"`
 	FromY  float64 `json:"fromY"`
 	ToX    float64 `json:"toX"`
@@ -114,6 +173,18 @@ type BattleStateSnapshot struct {
 	Mode                string           `json:"mode"`
 	RoomAffix           string           `json:"roomAffix"`
 	RoomAffixLabel      string           `json:"roomAffixLabel,omitempty"`
+	WeeklyAffixID       string           `json:"weeklyAffixId,omitempty"`
+	WeeklyAffixTitle    string           `json:"weeklyAffixTitle,omitempty"`
+	WeeklyAffixDesc     string           `json:"weeklyAffixDesc,omitempty"`
+	OpenBackfill        bool             `json:"openBackfill"`
+	DefenderFormation   string           `json:"defenderFormation,omitempty"`
+	AttackerFormation   string           `json:"attackerFormation,omitempty"`
+	CoreShield          int              `json:"coreShield"`
+	BannedSkills        []string         `json:"bannedSkills,omitempty"`
+	BanWindowSeconds    int              `json:"banWindowSeconds"`
+	TelegraphText       string           `json:"telegraphText,omitempty"`
+	TelegraphRemainMs   int              `json:"telegraphRemainMs"`
+	ParryCount          int              `json:"parryCount"`
 	CityID              string           `json:"cityId"`
 	CityName            string           `json:"cityName"`
 	SharedThemeID       string           `json:"sharedThemeId,omitempty"`
@@ -167,6 +238,14 @@ type SwitchTeamPayload struct {
 	Team string `json:"team"` // defender | attacker
 }
 
+type SelectFormationPayload struct {
+	FormationID string `json:"formationId"` // tianfu | dizai | fengyang | yunchui | huyi
+}
+
+type BanSkillPayload struct {
+	SkillID string `json:"skillId"` // shield | repair | reinforce | golem | boss
+}
+
 type ChooseBlessingPayload struct {
 	BlessingID string `json:"blessingId"`
 }
@@ -193,21 +272,23 @@ type MatchResultEvent struct {
 	WinnerTeam      string `json:"winnerTeam"`
 	WavesCleared    int    `json:"wavesCleared"`
 	TotalKills      int    `json:"totalKills"`
+	ParryCount      int    `json:"parryCount,omitempty"`
 	RewardSilver    int64  `json:"rewardSilver"`
 	RewardHonor     int    `json:"rewardHonor"`
 	SummaryText     string `json:"summaryText"`
 }
 
 type DefenseSettleCallback struct {
-	MatchID      string `json:"matchId"`
-	CityID       string `json:"cityId"`
-	Mode         string `json:"mode"`
-	Victory      bool   `json:"victory"`
-	WavesCleared int    `json:"wavesCleared"`
-	RewardSilver int64  `json:"rewardSilver"`
-	RewardHonor  int    `json:"rewardHonor"`
-	Headline     string `json:"headline"`
-	Signature    string `json:"signature"`
+	MatchID        string   `json:"matchId"`
+	CityID         string   `json:"cityId"`
+	Mode           string   `json:"mode"`
+	Victory        bool     `json:"victory"`
+	WavesCleared   int      `json:"wavesCleared"`
+	RewardSilver   int64    `json:"rewardSilver"`
+	RewardHonor    int      `json:"rewardHonor"`
+	Headline       string   `json:"headline"`
+	ParticipantIDs []string `json:"participantIds,omitempty"`
+	Signature      string   `json:"signature"`
 }
 
 type ErrorPayload struct {
