@@ -58,8 +58,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"ok":           true,
 		"node_id":      s.nodeID,
 		"service":      "yunjian-defense-node",
-		"version":      "0.3.0",
-		"modes":        []string{"coop_wave", "endless_wave", "festival_beast", "pvp_duel"},
+		"version":      "0.4.0",
+		"modes":        []string{"coop_wave", "endless_wave", "festival_beast", "pvp_duel", "puzzle_challenge"},
 		"weekly_affix": wa.AffixID,
 	})
 }
@@ -92,7 +92,7 @@ func (s *Server) handleRotation(w http.ResponseWriter, r *http.Request) {
 			NextRotateUnix: wa.NextRotateUnix,
 		},
 		Formations:    forms,
-		Modes:         []string{"coop_wave", "endless_wave", "festival_beast", "pvp_duel"},
+		Modes:         []string{"coop_wave", "endless_wave", "festival_beast", "pvp_duel", "puzzle_challenge"},
 		PvpBanTargets: []string{"shield", "repair", "reinforce", "golem", "boss"},
 		ZeroPayToWin:  true,
 	})

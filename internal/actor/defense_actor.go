@@ -136,7 +136,13 @@ type DefenseRoomActor struct {
 	inviteCode          string
 	sharedThemeID       string
 	sharedThemeBy       string
-	mode                string // coop_wave | endless_wave | festival_beast | pvp_duel
+	formationVfxID      string
+	puzzleID            string
+	puzzleTitle         string
+	isPuzzleVerify      bool
+	puzzleStartSpirit   int
+	totalSpiritSpent    int
+	mode                string // coop_wave | endless_wave | festival_beast | pvp_duel | puzzle_challenge
 	roomAffix           string // normal | wealth_rain | thunder_storm
 	roomAffixLabel      string
 	weeklyAffix         sim.WeeklyAffixSpec
@@ -182,6 +188,7 @@ type DefenseRoomActor struct {
 	pendingBlessings    []domain.BlessingOption
 	activeBlessings     map[string]bool
 	roadPath            []domain.GridCoord
+	landmarks           []domain.BattleLandmarkNode
 	players          map[string]*domain.DefensePlayer
 	sessions         map[string]*Session
 	towers           map[string]*towerRuntime
@@ -215,9 +222,9 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 	affixID, affixLabel := sim.NormalizeRoomAffix(strings.ToLower(strings.TrimSpace(req.RoomAffix)))
 	weeklyAffix := sim.ResolveWeeklyWuxingAffix(time.Now())
 	defForm := sim.NormalizeFormation(req.FormationID)
-	openBackfill := mode != "pvp_duel"
+	openBackfill := mode != "pvp_duel" && mode != "puzzle_challenge"
 	if req.OpenBackfill != nil {
-		openBackfill = *req.OpenBackfill && mode != "pvp_duel"
+		openBackfill = *req.OpenBackfill && mode != "pvp_duel" && mode != "puzzle_challenge"
 	}
 	w, h := req.GridWidth, req.GridHeight
 	if w < 12 || w > 64 {
@@ -252,6 +259,27 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 		maxWaves = 3
 		remainMs = 240000
 		rerolls = 1
+	} else if mode == "puzzle_challenge" {
+		maxWaves = 3
+		remainMs = 240000
+		rerolls = 0
+		powerBonus = 50
+		waterBonus = 50
+		syn = domain.CitySynergy{}
+		maxHP = 260
+	}
+	landmarks := make([]domain.BattleLandmarkNode, 0, len(req.Landmarks))
+	if mode != "pvp_duel" {
+		for i, lm := range req.Landmarks {
+			if i >= 8 {
+				break
+			}
+			k := strings.ToLower(strings.TrimSpace(lm.Kind))
+			if k == "power" || k == "water" || k == "civic" {
+				lm.Kind = k
+				landmarks = append(landmarks, lm)
+			}
+		}
 	}
 	var synTags []string
 	if mode == "pvp_duel" {
@@ -259,6 +287,7 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 		powerBonus = 50
 		waterBonus = 50
 		syn = domain.CitySynergy{}
+		landmarks = nil
 		affixID, affixLabel = sim.NormalizeRoomAffix("normal")
 		maxHP = 320
 		maxWaves = 1
@@ -266,7 +295,15 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 		rerolls = 0
 		banWindowMs = 15000
 		synTags = []string{"演武公平归一化：攻防数值完全平衡（支持开局15秒同步暗Ban 1技与免费切阵法）"}
+	} else if mode == "puzzle_challenge" {
+		synTags = append(synTags, "千城演阵坊公平考题：固定灵力、零数值差、沿作者真实城池路网与阵眼破阵！")
+		if len(landmarks) > 0 {
+			synTags = append(synTags, fmt.Sprintf("城建实体阵眼：%d 处（邻近对应阵塔触发实体共鸣）", len(landmarks)))
+		}
 	} else {
+		if len(landmarks) > 0 {
+			synTags = append(synTags, fmt.Sprintf("城建实体阵眼：%d 处（电厂助雷+20%% / 水坊助水+35%% / 地标助火+15%%）", len(landmarks)))
+		}
 		if syn.ThunderHastePct > 0 {
 			synTags = append(synTags, fmt.Sprintf("城池电厂：雷塔攻速+%d%%", syn.ThunderHastePct))
 		}
@@ -301,11 +338,21 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 		sharedThemeBy = hostName
 	}
 
+	puzStartSpirit := req.PuzzleStartSpirit
+	if puzStartSpirit < 100 || puzStartSpirit > 220 {
+		puzStartSpirit = 140
+	}
+
 	a := &DefenseRoomActor{
 		roomID:              roomID,
 		inviteCode:          inviteCode,
 		sharedThemeID:       sharedTheme,
 		sharedThemeBy:       sharedThemeBy,
+		formationVfxID:      strings.TrimSpace(req.FormationVfxID),
+		puzzleID:            strings.TrimSpace(req.PuzzleID),
+		puzzleTitle:         strings.TrimSpace(req.PuzzleTitle),
+		isPuzzleVerify:      req.IsPuzzleVerify,
+		puzzleStartSpirit:   puzStartSpirit,
 		inbox:               make(chan roomMsg, 256),
 		stopped:             make(chan struct{}),
 		tickMs:              tickMs,
@@ -345,6 +392,7 @@ func NewDefenseRoomActor(roomID, inviteCode, hostID, hostName string, req domain
 		blessingSeed:        time.Now().UnixNano()%100000 + 17,
 		activeBlessings:     make(map[string]bool),
 		roadPath:            append([]domain.GridCoord(nil), road...),
+		landmarks:           landmarks,
 		players:             make(map[string]*domain.DefensePlayer),
 		sessions:            make(map[string]*Session),
 		towers:              make(map[string]*towerRuntime),
@@ -578,7 +626,9 @@ func (a *DefenseRoomActor) handleJoin(s *Session) {
 
 	if _, exists := a.players[s.PlayerID]; !exists {
 		initSpirit := 140 + a.powerBonus/2 + a.synergy.StartSpiritBonus
-		if team == "attacker" {
+		if a.mode == "puzzle_challenge" {
+			initSpirit = a.puzzleStartSpirit
+		} else if team == "attacker" {
 			initSpirit = 120
 		}
 		a.players[s.PlayerID] = &domain.DefensePlayer{
@@ -654,6 +704,7 @@ func (a *DefenseRoomActor) handlePlaceTower(s *Session, req domain.PlaceTowerPay
 				return
 			}
 			p.Spirit -= upCost
+			a.totalSpiritSpent += upCost
 			tr.data.Level++
 			p.Score += 15
 			a.broadcastState()
@@ -667,17 +718,20 @@ func (a *DefenseRoomActor) handlePlaceTower(s *Session, req domain.PlaceTowerPay
 		return
 	}
 	p.Spirit -= spec.Cost
+	a.totalSpiritSpent += spec.Cost
 	a.seq++
 	tid := fmt.Sprintf("tw_%s_%d", a.roomID, a.seq)
+	resKind := a.resolveTowerResonance(spec.Kind, req.X, req.Y)
 	a.towers[tid] = &towerRuntime{
 		data: domain.DefenseTower{
-			TowerID:   tid,
-			Kind:      spec.Kind,
-			X:         req.X,
-			Y:         req.Y,
-			Level:     1,
-			OwnerID:   p.PlayerID,
-			OwnerName: p.Nickname,
+			TowerID:       tid,
+			Kind:          spec.Kind,
+			X:             req.X,
+			Y:             req.Y,
+			Level:         1,
+			OwnerID:       p.PlayerID,
+			OwnerName:     p.Nickname,
+			ResonanceKind: resKind,
 		},
 	}
 	a.towerAt[coord] = tid
@@ -797,6 +851,7 @@ func (a *DefenseRoomActor) handleCastSkill(s *Session, req domain.CastSkillPaylo
 			return
 		}
 		p.Spirit -= cost
+		a.totalSpiritSpent += cost
 		dur := 6000
 		if a.activeBlessings["jade_bastion"] {
 			dur += 3000
@@ -818,6 +873,7 @@ func (a *DefenseRoomActor) handleCastSkill(s *Session, req domain.CastSkillPaylo
 			return
 		}
 		p.Spirit -= cost
+		a.totalSpiritSpent += cost
 		baseHeal := 55 + a.waterBonus/4
 		heal := baseHeal * (100 + a.synergy.RepairBoostPct) / 100
 		a.cityHP = clampInt(a.cityHP+heal, 0, a.maxCityHP)
@@ -830,6 +886,7 @@ func (a *DefenseRoomActor) handleCastSkill(s *Session, req domain.CastSkillPaylo
 			return
 		}
 		p.Spirit -= cost
+		a.totalSpiritSpent += cost
 		a.reinforceMs = 6000
 		for _, pl := range a.players {
 			if pl.Team == "defender" {
@@ -1143,12 +1200,18 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		if tr.data.Kind == "thunder" && a.defenderFormation == "tianfu" {
 			rng += 0.5
 		}
+		if tr.data.ResonanceKind == "civic" && tr.data.Kind == "fire" {
+			rng += 0.6
+		}
 		target := a.findTargetInRange(float64(tr.data.X), float64(tr.data.Y), rng)
 		if target == nil {
 			continue
 		}
 		dmg := int(float64(spec.Damage) * (1.0 + 0.35*float64(tr.data.Level-1)))
 		if tr.data.Kind == "thunder" {
+			if tr.data.ResonanceKind == "power" {
+				dmg = dmg * 120 / 100
+			}
 			if a.defenderFormation == "tianfu" {
 				dmg = dmg * 115 / 100
 			}
@@ -1157,6 +1220,9 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 			}
 		}
 		if tr.data.Kind == "fire" {
+			if tr.data.ResonanceKind == "civic" {
+				dmg = dmg * 115 / 100
+			}
 			if a.activeBlessings["fire_blazing"] {
 				dmg = dmg * 130 / 100
 			}
@@ -1182,6 +1248,10 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		slowMs := spec.SlowMs
 		splashRad := spec.SplashRad
 		if tr.data.Kind == "water" {
+			if tr.data.ResonanceKind == "water" {
+				slowMs = slowMs * 135 / 100
+				splashRad += 0.4
+			}
 			if a.synergy.WaterSlowPct > 0 {
 				slowMs = slowMs * (100 + a.synergy.WaterSlowPct) / 100
 			}
@@ -1305,11 +1375,35 @@ func (a *DefenseRoomActor) stepSim(dtMs int) {
 		a.finishMatch(true, "defender")
 		return
 	}
-	// 协同守城 / 瑞兽迎春击退全部波次胜利判定
-	if (a.mode == "coop_wave" || a.mode == "festival_beast") && a.currentWave >= a.maxWaves && len(a.pendingSpawns) == 0 && len(a.enemies) == 0 {
+	// 协同守城 / 瑞兽迎春 / 千城演阵坊考题击退全部波次胜利判定
+	if (a.mode == "coop_wave" || a.mode == "festival_beast" || a.mode == "puzzle_challenge") && a.currentWave >= a.maxWaves && len(a.pendingSpawns) == 0 && len(a.enemies) == 0 {
 		a.finishMatch(true, "defender")
 		return
 	}
+}
+
+// resolveTowerResonance 检查新建防御阵塔是否位于真实城建阵眼（电厂/水厂/地标）2.5 格内并触发实体共鸣（PvP 自动关闭）
+func (a *DefenseRoomActor) resolveTowerResonance(towerKind string, tx, ty int) string {
+	if a.mode == "pvp_duel" || len(a.landmarks) == 0 {
+		return ""
+	}
+	want := ""
+	switch towerKind {
+	case "thunder":
+		want = "power"
+	case "water":
+		want = "water"
+	case "fire":
+		want = "civic"
+	default:
+		return ""
+	}
+	for _, lm := range a.landmarks {
+		if lm.Kind == want && dist2D(float64(tx), float64(ty), float64(lm.X), float64(lm.Y)) <= 2.5 {
+			return want
+		}
+	}
+	return ""
 }
 
 func (a *DefenseRoomActor) activeDefenderCount() int {
@@ -1592,6 +1686,9 @@ func (a *DefenseRoomActor) finishMatch(defenderVictory bool, winnerTeam string) 
 		ParryCount:      a.parryCount,
 		RewardSilver:    rewardSilver,
 		RewardHonor:     rewardHonor,
+		PuzzleID:        a.puzzleID,
+		IsPuzzleVerify:  a.isPuzzleVerify,
+		SpiritSpent:     a.totalSpiritSpent,
 		SummaryText:     summary,
 	}
 	participants := make([]string, 0, len(a.players))
@@ -1612,12 +1709,21 @@ func (a *DefenseRoomActor) postSettlement(res domain.MatchResultEvent, participa
 	headline := "护城大阵联防大捷"
 	if a.mode == "pvp_duel" {
 		headline = "云间城主演武战报"
+	} else if a.mode == "puzzle_challenge" && res.DefenderVictory {
+		if a.isPuzzleVerify {
+			headline = "千城演阵坊验题上架成功"
+		} else {
+			headline = "千城演阵坊破阵告捷"
+		}
 	} else if a.mode == "festival_beast" && res.DefenderVictory {
 		headline = "瑞兽迎春破阵告捷"
 	} else if !res.DefenderVictory {
 		headline = "城防天劫修缮通告"
 	}
 	canonical := fmt.Sprintf("%s|%s|%s|%t|%d|%d|%d", res.MatchID, res.CityID, res.Mode, res.DefenderVictory, res.WavesCleared, res.RewardSilver, res.RewardHonor)
+	if a.puzzleID != "" {
+		canonical = fmt.Sprintf("%s|%s|%t|%d", canonical, a.puzzleID, a.isPuzzleVerify, a.totalSpiritSpent)
+	}
 	cb := domain.DefenseSettleCallback{
 		MatchID:        res.MatchID,
 		CityID:         res.CityID,
@@ -1628,6 +1734,9 @@ func (a *DefenseRoomActor) postSettlement(res domain.MatchResultEvent, participa
 		RewardHonor:    res.RewardHonor,
 		Headline:       headline,
 		ParticipantIDs: participants,
+		PuzzleID:       a.puzzleID,
+		IsPuzzleVerify: a.isPuzzleVerify,
+		SpiritSpent:    a.totalSpiritSpent,
 		Signature:      a.tokens.SignMessage(canonical),
 	}
 	raw, err := json.Marshal(cb)
@@ -1722,6 +1831,11 @@ func (a *DefenseRoomActor) buildSnapshot() domain.BattleStateSnapshot {
 		CityName:            a.cityName,
 		SharedThemeID:       a.sharedThemeID,
 		SharedThemeBy:       a.sharedThemeBy,
+		FormationVfxID:      a.formationVfxID,
+		PuzzleID:            a.puzzleID,
+		PuzzleTitle:         a.puzzleTitle,
+		IsPuzzleVerify:      a.isPuzzleVerify,
+		SpiritSpent:         a.totalSpiritSpent,
 		Status:              a.status,
 		CurrentWave:         a.currentWave,
 		MaxWaves:            a.maxWaves,
@@ -1737,6 +1851,7 @@ func (a *DefenseRoomActor) buildSnapshot() domain.BattleStateSnapshot {
 		ActiveBlessings:     activeBless,
 		SynergySummary:      append([]string(nil), a.synergySummary...),
 		RoadPath:            append([]domain.GridCoord(nil), a.roadPath...),
+		Landmarks:           append([]domain.BattleLandmarkNode(nil), a.landmarks...),
 		Players:             players,
 		Towers:              towers,
 		Enemies:             enemies,

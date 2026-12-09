@@ -321,6 +321,8 @@ func normalizeMode(raw string) string {
 		return "endless_wave"
 	case "festival_beast":
 		return "festival_beast"
+	case "puzzle_challenge":
+		return "puzzle_challenge"
 	default:
 		return "coop_wave"
 	}

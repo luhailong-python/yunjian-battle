@@ -7,6 +7,13 @@ type GridCoord struct {
 	Y float64 `json:"y"`
 }
 
+type BattleLandmarkNode struct {
+	Kind  string `json:"kind"` // power | water | civic
+	X     int    `json:"x"`
+	Y     int    `json:"y"`
+	Label string `json:"label"`
+}
+
 type CitySynergy struct {
 	ThunderHastePct  int `json:"thunderHastePct"`  // 0..25
 	WaterSlowPct     int `json:"waterSlowPct"`     // 0..25
@@ -49,19 +56,25 @@ type DefenseRotationResponse struct {
 }
 
 type CreateDefenseRoomRequest struct {
-	Mode          string      `json:"mode"`                // coop_wave | endless_wave | festival_beast | pvp_duel
-	RoomAffix     string      `json:"roomAffix,omitempty"` // normal | wealth_rain | thunder_storm
-	FormationID   string      `json:"formationId,omitempty"`
-	OpenBackfill  *bool       `json:"openBackfill,omitempty"`
-	CityID        string      `json:"cityId"`
-	CityName      string      `json:"cityName"`
-	GridWidth     int         `json:"gridWidth"`
-	GridHeight    int         `json:"gridHeight"`
-	PowerBonus    int         `json:"powerBonus"` // 0..100
-	WaterBonus    int         `json:"waterBonus"` // 0..100
-	Synergy       CitySynergy `json:"synergy"`
-	SharedThemeID string      `json:"sharedThemeId,omitempty"` // 房主/队友纯视觉主题共享（0 数值加成）
-	RoadPath      []GridCoord `json:"roadPath,omitempty"`
+	Mode              string               `json:"mode"`                // coop_wave | endless_wave | festival_beast | pvp_duel | puzzle_challenge
+	RoomAffix         string               `json:"roomAffix,omitempty"` // normal | wealth_rain | thunder_storm
+	FormationID       string               `json:"formationId,omitempty"`
+	OpenBackfill      *bool                `json:"openBackfill,omitempty"`
+	CityID            string               `json:"cityId"`
+	CityName          string               `json:"cityName"`
+	GridWidth         int                  `json:"gridWidth"`
+	GridHeight        int                  `json:"gridHeight"`
+	PowerBonus        int                  `json:"powerBonus"` // 0..100
+	WaterBonus        int                  `json:"waterBonus"` // 0..100
+	Synergy           CitySynergy          `json:"synergy"`
+	SharedThemeID     string               `json:"sharedThemeId,omitempty"` // 房主/队友纯视觉主题共享（0 数值加成）
+	FormationVfxID    string               `json:"formationVfxId,omitempty"` // 纯视觉脚底护城大阵纹（0 数值加成）
+	RoadPath          []GridCoord          `json:"roadPath,omitempty"`
+	Landmarks         []BattleLandmarkNode `json:"landmarks,omitempty"`
+	PuzzleID          string               `json:"puzzleId,omitempty"`
+	PuzzleTitle       string               `json:"puzzleTitle,omitempty"`
+	IsPuzzleVerify    bool                 `json:"isPuzzleVerify,omitempty"`
+	PuzzleStartSpirit int                  `json:"puzzleStartSpirit,omitempty"`
 }
 
 type QuickMatchRequest struct {
@@ -138,13 +151,14 @@ type DefensePlayer struct {
 }
 
 type DefenseTower struct {
-	TowerID   string `json:"towerId"`
-	Kind      string `json:"kind"` // thunder | water | fire
-	X         int    `json:"x"`
-	Y         int    `json:"y"`
-	Level     int    `json:"level"`
-	OwnerID   string `json:"ownerId"`
-	OwnerName string `json:"ownerName"`
+	TowerID       string `json:"towerId"`
+	Kind          string `json:"kind"` // thunder | water | fire
+	X             int    `json:"x"`
+	Y             int    `json:"y"`
+	Level         int    `json:"level"`
+	OwnerID       string `json:"ownerId"`
+	OwnerName     string `json:"ownerName"`
+	ResonanceKind string `json:"resonanceKind,omitempty"` // power | water | civic（毗邻实体城建阵眼产生共鸣）
 }
 
 type DefenseEnemy struct {
@@ -186,10 +200,15 @@ type BattleStateSnapshot struct {
 	TelegraphRemainMs   int              `json:"telegraphRemainMs"`
 	ParryCount          int              `json:"parryCount"`
 	CityID              string           `json:"cityId"`
-	CityName            string           `json:"cityName"`
-	SharedThemeID       string           `json:"sharedThemeId,omitempty"`
-	SharedThemeBy       string           `json:"sharedThemeBy,omitempty"`
-	Status              string           `json:"status"` // waiting | running | finished
+	CityName            string               `json:"cityName"`
+	SharedThemeID       string               `json:"sharedThemeId,omitempty"`
+	SharedThemeBy       string               `json:"sharedThemeBy,omitempty"`
+	FormationVfxID      string               `json:"formationVfxId,omitempty"`
+	PuzzleID            string               `json:"puzzleId,omitempty"`
+	PuzzleTitle         string               `json:"puzzleTitle,omitempty"`
+	IsPuzzleVerify      bool                 `json:"isPuzzleVerify,omitempty"`
+	SpiritSpent         int                  `json:"spiritSpent"`
+	Status              string               `json:"status"` // waiting | running | finished
 	CurrentWave         int              `json:"currentWave"`
 	MaxWaves            int              `json:"maxWaves"`
 	RemainingSeconds    int              `json:"remainingSeconds"`
@@ -202,9 +221,10 @@ type BattleStateSnapshot struct {
 	BlessingRerollsLeft int              `json:"blessingRerollsLeft"`
 	PendingBlessings    []BlessingOption `json:"pendingBlessings,omitempty"`
 	ActiveBlessings     []string         `json:"activeBlessings,omitempty"`
-	SynergySummary      []string         `json:"synergySummary,omitempty"`
-	RoadPath            []GridCoord      `json:"roadPath"`
-	Players             []DefensePlayer  `json:"players"`
+	SynergySummary      []string             `json:"synergySummary,omitempty"`
+	RoadPath            []GridCoord          `json:"roadPath"`
+	Landmarks           []BattleLandmarkNode `json:"landmarks,omitempty"`
+	Players             []DefensePlayer      `json:"players"`
 	Towers              []DefenseTower   `json:"towers"`
 	Enemies             []DefenseEnemy   `json:"enemies"`
 	Effects             []AttackEffect   `json:"effects"`
@@ -275,6 +295,9 @@ type MatchResultEvent struct {
 	ParryCount      int    `json:"parryCount,omitempty"`
 	RewardSilver    int64  `json:"rewardSilver"`
 	RewardHonor     int    `json:"rewardHonor"`
+	PuzzleID        string `json:"puzzleId,omitempty"`
+	IsPuzzleVerify  bool   `json:"isPuzzleVerify,omitempty"`
+	SpiritSpent     int    `json:"spiritSpent,omitempty"`
 	SummaryText     string `json:"summaryText"`
 }
 
@@ -288,6 +311,9 @@ type DefenseSettleCallback struct {
 	RewardHonor    int      `json:"rewardHonor"`
 	Headline       string   `json:"headline"`
 	ParticipantIDs []string `json:"participantIds,omitempty"`
+	PuzzleID       string   `json:"puzzleId,omitempty"`
+	IsPuzzleVerify bool     `json:"isPuzzleVerify,omitempty"`
+	SpiritSpent    int      `json:"spiritSpent,omitempty"`
 	Signature      string   `json:"signature"`
 }
 
