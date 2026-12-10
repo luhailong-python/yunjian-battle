@@ -50,9 +50,9 @@ var TowerCatalog = map[string]TowerSpec{
 		Kind:       "fire",
 		Cost:       45,
 		Range:      3.8,
-		Damage:     30,
-		CooldownMs: 1100,
-		SplashRad:  2.0,
+		Damage:     36,
+		CooldownMs: 1000,
+		SplashRad:  2.2,
 		SlowMs:     0,
 	},
 }

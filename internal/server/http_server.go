@@ -118,6 +118,7 @@ func (s *Server) handleQuickMatch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req domain.QuickMatchRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, domain.QuickMatchResponse{Ok: false, Error: "invalid json body"})
@@ -177,6 +178,7 @@ func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req domain.CreateDefenseRoomRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, domain.CreateDefenseRoomResponse{Ok: false, Error: "invalid json body"})

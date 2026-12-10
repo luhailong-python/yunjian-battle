@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"defense_node/internal/auth"
@@ -201,6 +202,8 @@ type DefenseRoomActor struct {
 	broadcastAccMs   int
 	pendingEffects   []domain.AttackEffect
 	seq              int64
+	finishedAtUnix   atomic.Int64
+	activeSessions   atomic.Int32
 }
 
 func defaultRoadPath(w, h int) []domain.GridCoord {
@@ -528,10 +531,24 @@ func (a *DefenseRoomActor) Stop() {
 	})
 }
 
+func (a *DefenseRoomActor) CanEvict(nowUnix, ttlSeconds int64) bool {
+	fin := a.finishedAtUnix.Load()
+	return fin > 0 && nowUnix-fin >= ttlSeconds && a.activeSessions.Load() == 0
+}
+
 func (a *DefenseRoomActor) loop() {
 	defer close(a.stopped)
 	ticker := time.NewTicker(time.Duration(a.tickMs) * time.Millisecond)
 	defer ticker.Stop()
+	var tickerCh <-chan time.Time = ticker.C
+
+	syncLifecycle := func() {
+		a.activeSessions.Store(int32(len(a.sessions)))
+		if a.status == "finished" && tickerCh != nil {
+			ticker.Stop()
+			tickerCh = nil
+		}
+	}
 
 	for {
 		select {
@@ -589,7 +606,8 @@ func (a *DefenseRoomActor) loop() {
 				close(m.done)
 				return
 			}
-		case <-ticker.C:
+			syncLifecycle()
+		case <-tickerCh:
 			if len(a.sessions) > 0 && a.status == "running" {
 				a.stepSim(a.tickMs)
 				a.broadcastAccMs += a.tickMs
@@ -598,6 +616,7 @@ func (a *DefenseRoomActor) loop() {
 					a.broadcastState()
 				}
 			}
+			syncLifecycle()
 		}
 	}
 }
@@ -1647,6 +1666,7 @@ func (a *DefenseRoomActor) finishMatch(defenderVictory bool, winnerTeam string) 
 		return
 	}
 	a.status = "finished"
+	a.finishedAtUnix.Store(time.Now().Unix())
 	wavesCleared := a.currentWave
 	if !defenderVictory && wavesCleared > 0 {
 		wavesCleared--
@@ -1984,7 +2004,31 @@ func generateInviteCode(seq int64) string {
 	return string(buf[:])
 }
 
+const finishedRoomTTLSeconds int64 = 600
+
+func (h *DefenseHub) pruneFinishedRooms() []*DefenseRoomActor {
+	nowUnix := h.now().Unix()
+	var evicted []*DefenseRoomActor
+	h.mu.Lock()
+	for id, room := range h.rooms {
+		if room.CanEvict(nowUnix, finishedRoomTTLSeconds) {
+			delete(h.rooms, id)
+			for code, byCodeRoom := range h.byCode {
+				if byCodeRoom == room {
+					delete(h.byCode, code)
+				}
+			}
+			evicted = append(evicted, room)
+		}
+	}
+	h.mu.Unlock()
+	return evicted
+}
+
 func (h *DefenseHub) CreateRoom(hostID, hostName string, req domain.CreateDefenseRoomRequest) domain.DefenseRoomSummary {
+	for _, r := range h.pruneFinishedRooms() {
+		r.Stop()
+	}
 	h.mu.Lock()
 	h.seq++
 	rid := fmt.Sprintf("def_%d_%d", time.Now().Unix(), h.seq)
