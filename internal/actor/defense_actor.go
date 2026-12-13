@@ -899,6 +899,10 @@ func (a *DefenseRoomActor) handleCastSkill(s *Session, req domain.CastSkillPaylo
 		p.Score += 20
 		a.pendingEffects = append(a.pendingEffects, domain.AttackEffect{Kind: "repair", FromX: core.X, FromY: core.Y, ToX: core.X, ToY: core.Y, Damage: heal})
 	case "reinforce":
+		if a.reinforceMs > 0 {
+			a.sendError(s, "SKILL_ON_COOLDOWN", "灵力驰援增益生效中，结束后方可再次施放")
+			return
+		}
 		cost := calcCost(30)
 		if p.Spirit < cost {
 			a.sendError(s, "INSUFFICIENT_SPIRIT", fmt.Sprintf("灵力驰援需 %d 灵力", cost))
@@ -907,8 +911,9 @@ func (a *DefenseRoomActor) handleCastSkill(s *Session, req domain.CastSkillPaylo
 		p.Spirit -= cost
 		a.totalSpiritSpent += cost
 		a.reinforceMs = 6000
+		// 仅向队友输送 +28 灵力（避免施法者借云垂/水周折扣刷无限灵力），全队获得 6 秒 1.4x 攻速增益
 		for _, pl := range a.players {
-			if pl.Team == "defender" {
+			if pl.Team == "defender" && pl.PlayerID != p.PlayerID {
 				pl.Spirit = clampInt(pl.Spirit+28, 0, 400)
 			}
 		}

@@ -23,23 +23,46 @@ type Server struct {
 	tokens      *auth.TokenManager
 	hub         *actor.DefenseHub
 	mux         *http.ServeMux
+	security    SecurityConfig
+	limiter     *RateLimiter
 	sessionSeq  atomic.Int64
 }
 
 func NewServer(nodeID, publicWsURL string, tokens *auth.TokenManager, hub *actor.DefenseHub) *Server {
+	sec := DefaultSecurityConfig()
 	s := &Server{
 		nodeID:      nodeID,
 		publicWsURL: publicWsURL,
 		tokens:      tokens,
 		hub:         hub,
 		mux:         http.NewServeMux(),
+		security:    sec,
+		limiter:     NewRateLimiter(sec.RateLimitRPS, sec.RateLimitBurst, sec.TrustProxy),
 	}
 	s.registerRoutes()
 	return s
 }
 
+func (s *Server) SetSecurityConfig(cfg SecurityConfig) {
+	if cfg.RateLimitRPS <= 0 {
+		cfg.RateLimitRPS = DefaultRateLimitRPS
+	}
+	if cfg.RateLimitBurst <= 0 {
+		cfg.RateLimitBurst = DefaultRateLimitBurst
+	}
+	cleanOrigins := make([]string, 0, len(cfg.AllowedOrigins))
+	for _, o := range cfg.AllowedOrigins {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			cleanOrigins = append(cleanOrigins, trimmed)
+		}
+	}
+	cfg.AllowedOrigins = cleanOrigins
+	s.security = cfg
+	s.limiter = NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst, cfg.TrustProxy)
+}
+
 func (s *Server) Handler() http.Handler {
-	return withCORS(s.mux)
+	return withSecurityHeaders(withCORS(s.security.AllowedOrigins, s.limiter.Middleware(s.mux)))
 }
 
 func (s *Server) registerRoutes() {
@@ -103,7 +126,7 @@ func (s *Server) resolveWsURL(r *http.Request) string {
 		return s.publicWsURL
 	}
 	scheme := "ws"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if r.TLS != nil || (s.security.TrustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) {
 		scheme = "wss"
 	}
 	return fmt.Sprintf("%s://%s/ws/defense", scheme, r.Host)
@@ -185,14 +208,7 @@ func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		summary := s.hub.CreateRoom(claims.PlayerID, claims.Nickname, req)
-		wsURL := s.publicWsURL
-		if wsURL == "" {
-			scheme := "ws"
-			if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-				scheme = "wss"
-			}
-			wsURL = fmt.Sprintf("%s://%s/ws/defense", scheme, r.Host)
-		}
+		wsURL := s.resolveWsURL(r)
 		log.Printf("defense_node event=room_created room_id=%s mode=%s city_id=%s host=%s", summary.RoomID, summary.Mode, summary.CityID, claims.PlayerID)
 		writeJSON(w, http.StatusCreated, domain.CreateDefenseRoomResponse{
 			Ok:    true,
@@ -335,19 +351,6 @@ func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (auth.Claim
 		return auth.Claims{}, false
 	}
 	return claims, true
-}
-
-func withCORS(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
